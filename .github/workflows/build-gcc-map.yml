@@ -81,7 +81,7 @@ jobs:
 
       - name: Build darb-alsahara-gcc.map
         env:
-          JAVACMD_OPTIONS: "-Xmx12G"
+          JAVACMD_OPTIONS: "-Xmx6G"
         run: |
           $OSMOSIS_BIN \
             --read-pbf file=gcc-states-latest.osm.pbf \
@@ -89,7 +89,7 @@ jobs:
               file=darb-alsahara-gcc.map \
               tag-conf-file=tag-mapping-custom.xml \
               preferred-languages=ar,en \
-              type=ram \
+              type=hd \
               threads=4 \
               zoom-interval-conf=5,0,7,10,8,11,14,12,21
           ls -lh darb-alsahara-gcc.map
