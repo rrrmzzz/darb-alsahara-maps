@@ -2,6 +2,8 @@ name: Build Darb Al-Sahara GCC Map
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: '0 0 * * 5' # تحديث تلقائي كل جمعة الساعة 3:00 فجراً بتوقيت السعودية
 
 permissions:
   contents: write
@@ -58,25 +60,44 @@ jobs:
           tree = ET.parse("tag-mapping.xml")
           root = tree.getroot()
           ways = root.find(f"{{{NS}}}ways")
-          all_tags = ways.findall(f".//{{{NS}}}osm-tag")
+          pois = root.find(f"{{{NS}}}pois")
 
-          # رفع ظهور الرمال والمحميات والفياض إلى زوم أبعد
-          for tag in all_tags:
+          way_tags = ways.findall(f".//{{{NS}}}osm-tag")
+          for tag in way_tags:
               k, v = tag.attrib.get("key"), tag.attrib.get("value")
-              if (k, v) in [("natural", "sand"), ("natural", "beach")]:
+              if (k, v) in [("natural", "sand"), ("natural", "beach"), ("natural", "scree")]:
                   tag.attrib["zoom-appear"] = "6"
               elif (k, v) in [("boundary", "protected_area"), ("leisure", "nature_reserve")]:
                   tag.attrib["zoom-appear"] = "7"
+              elif (k, v) == ("natural", "valley"):
+                  tag.attrib["zoom-appear"] = "9"
 
-          # إضافة وسوم الصحراء والكثبان المفقودة في الخريطة الرسمية
-          for k, v in [("natural", "desert"), ("natural", "dune")]:
-              if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in all_tags):
+          # إضافة وسوم الرمال والصحاري والكثبان الناقصة في الخريطة الرسمية
+          for k, v in [
+              ("natural", "desert"),
+              ("natural", "dune"),
+              ("landcover", "sand"),
+              ("surface", "sand"),
+          ]:
+              if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in way_tags):
                   ET.SubElement(ways, f"{{{NS}}}osm-tag", {
                       "key": k, "value": v, "zoom-appear": "6"
                   })
 
+          # رفع ظهور أسماء المواقع والنفود والفياض في النقاط
+          poi_tags = pois.findall(f".//{{{NS}}}osm-tag")
+          for tag in poi_tags:
+              k, v = tag.attrib.get("key"), tag.attrib.get("value")
+              if (k, v) in [("place", "locality"), ("natural", "valley")]:
+                  tag.attrib["zoom-appear"] = "9"
+          for k, v in [("natural", "desert"), ("natural", "dune")]:
+              if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in poi_tags):
+                  ET.SubElement(pois, f"{{{NS}}}osm-tag", {
+                      "key": k, "value": v, "zoom-appear": "8"
+                  })
+
           tree.write("tag-mapping-custom.xml", encoding="utf-8", xml_declaration=True)
-          print("tag-mapping-custom.xml generated successfully.")
+          print("tag-mapping-custom.xml updated.")
           EOF
 
       - name: Build darb-alsahara-gcc.map
