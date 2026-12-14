@@ -3,7 +3,7 @@ name: Build Darb Al-Sahara GCC Map
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 0 * * 5' # تحديث تلقائي كل جمعة الساعة 3:00 فجراً بتوقيت السعودية
+    - cron: '0 0 * * 5'
 
 permissions:
   contents: write
@@ -46,9 +46,11 @@ jobs:
 
       - name: Download GCC PBF and Customise tag-mapping.xml
         run: |
-          wget -q --tries=5 --waitretry=5 -O gcc-states-latest.osm.pbf \
+          curl -4 -fSL --http1.1 --retry 8 --retry-delay 5 --retry-all-errors -C - \
+            -A "Mozilla/5.0" -o gcc-states-latest.osm.pbf \
             "https://download.geofabrik.de/asia/gcc-states-latest.osm.pbf"
-          wget -q --tries=5 --waitretry=5 -O tag-mapping.xml \
+          curl -4 -fSL --http1.1 --retry 8 --retry-delay 5 --retry-all-errors \
+            -A "Mozilla/5.0" -o tag-mapping.xml \
             "https://raw.githubusercontent.com/mapsforge/mapsforge/master/mapsforge-map-writer/src/main/config/tag-mapping.xml"
           python3 - << 'EOF'
           import xml.etree.ElementTree as ET
@@ -72,7 +74,6 @@ jobs:
               elif (k, v) == ("natural", "valley"):
                   tag.attrib["zoom-appear"] = "9"
 
-          # إضافة وسوم الرمال والصحاري والكثبان الناقصة في الخريطة الرسمية
           for k, v in [
               ("natural", "desert"),
               ("natural", "dune"),
@@ -84,7 +85,6 @@ jobs:
                       "key": k, "value": v, "zoom-appear": "6"
                   })
 
-          # رفع ظهور أسماء المواقع والنفود والفياض في النقاط
           poi_tags = pois.findall(f".//{{{NS}}}osm-tag")
           for tag in poi_tags:
               k, v = tag.attrib.get("key"), tag.attrib.get("value")
