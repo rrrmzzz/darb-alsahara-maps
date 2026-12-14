@@ -44,20 +44,25 @@ jobs:
 
       - name: Download GCC PBF and Customise tag-mapping.xml
         run: |
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o gcc-states-latest.osm.pbf \
+          wget -q --tries=5 --waitretry=5 -O gcc-states-latest.osm.pbf \
             "https://download.geofabrik.de/asia/gcc-states-latest.osm.pbf"
-          curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o tag-mapping.xml \
+          wget -q --tries=5 --waitretry=5 -O tag-mapping.xml \
             "https://raw.githubusercontent.com/mapsforge/mapsforge/master/mapsforge-map-writer/src/main/config/tag-mapping.xml"
           python3 - << 'EOF'
           import xml.etree.ElementTree as ET
 
+          NS = "http://mapsforge.org/tag-mapping"
+          ET.register_namespace("", NS)
+          ET.register_namespace("xsi", "http://www.w3.org/2001/XMLSchema-instance")
+
           tree = ET.parse("tag-mapping.xml")
           root = tree.getroot()
-          ways = root.find("ways")
+          ways = root.find(f"{{{NS}}}ways")
+          all_tags = ways.findall(f".//{{{NS}}}osm-tag")
 
           # رفع ظهور الرمال والمحميات والفياض إلى زوم أبعد
-          for tag in ways.findall(".//osm-tag"):
-              k, v = tag.attrib.get("k"), tag.attrib.get("v")
+          for tag in all_tags:
+              k, v = tag.attrib.get("key"), tag.attrib.get("value")
               if (k, v) in [("natural", "sand"), ("natural", "beach")]:
                   tag.attrib["zoom-appear"] = "6"
               elif (k, v) in [("boundary", "protected_area"), ("leisure", "nature_reserve")]:
@@ -65,12 +70,13 @@ jobs:
 
           # إضافة وسوم الصحراء والكثبان المفقودة في الخريطة الرسمية
           for k, v in [("natural", "desert"), ("natural", "dune")]:
-              if ways.find(f".//osm-tag[@k='{k}'][@v='{v}']") is None:
-                  ET.SubElement(ways, "osm-tag", {
-                      "k": k, "v": v, "zoom-appear": "6", "renderable": "true"
+              if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in all_tags):
+                  ET.SubElement(ways, f"{{{NS}}}osm-tag", {
+                      "key": k, "value": v, "zoom-appear": "6"
                   })
 
           tree.write("tag-mapping-custom.xml", encoding="utf-8", xml_declaration=True)
+          print("tag-mapping-custom.xml generated successfully.")
           EOF
 
       - name: Build darb-alsahara-gcc.map
