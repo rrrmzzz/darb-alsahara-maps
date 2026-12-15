@@ -22,8 +22,9 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Install Osmosis and Mapsforge Map-Writer
+      - name: Install Osmosis, Pyosmium and Mapsforge Map-Writer
         run: |
+          sudo apt-get update && sudo apt-get install -y python3-osmium
           mkdir -p osmosis ~/.openstreetmap/osmosis/plugins
           if curl -4 -fsSL --retry 6 --retry-delay 5 --retry-all-errors -o osmosis.zip \
             "https://github.com/openstreetmap/osmosis/releases/download/0.49.2/osmosis-0.49.2.zip"; then
@@ -36,7 +37,7 @@ jobs:
             chmod +x osmosis/bin/osmosis
             echo "OSMOSIS_BIN=./osmosis/bin/osmosis" >> $GITHUB_ENV
           else
-            sudo apt-get update && sudo apt-get install -y osmosis
+            sudo apt-get install -y osmosis
             echo "OSMOSIS_BIN=osmosis" >> $GITHUB_ENV
           fi
 
@@ -48,7 +49,7 @@ jobs:
               "https://repo.maven.apache.org/maven2/org/mapsforge/mapsforge-map-writer/0.25.0/mapsforge-map-writer-0.25.0-jar-with-dependencies.jar"
           fi
 
-      - name: Download GCC PBF and Customise tag-mapping.xml
+      - name: Download GCC PBF, Normalize Reserves & Customise tag-mapping.xml
         run: |
           URL_PBF="https://download.geofabrik.de/asia/gcc-states-latest.osm.pbf"
           if ! curl -4 -fSL --http1.1 --retry 8 --retry-delay 10 --retry-all-errors -C - \
@@ -56,6 +57,56 @@ jobs:
             wget -4 -q --tries=8 --waitretry=10 -c -U "Mozilla/5.0" -O gcc-states-latest.osm.pbf "$URL_PBF"
           fi
           test $(stat -c%s gcc-states-latest.osm.pbf) -gt 50000000
+
+          rm -f gcc-fixed.osm.pbf
+          python3 - << 'EOF'
+          import osmium
+
+          def is_reserve(tags):
+              b = tags.get("boundary")
+              l = tags.get("leisure")
+              lu = tags.get("landuse")
+              return (
+                  b in ("protected_area", "national_park")
+                  or l == "nature_reserve"
+                  or lu == "conservation"
+                  or "protect_class" in tags
+              )
+
+          class ReserveNormalizer(osmium.SimpleHandler):
+              def __init__(self, writer):
+                  super().__init__()
+                  self.writer = writer
+
+              def node(self, n):
+                  self.writer.add_node(n)
+
+              def way(self, w):
+                  if is_reserve(w.tags):
+                      mw = osmium.osm.mutable.Way(w)
+                      tags = dict(w.tags)
+                      tags["boundary"] = "protected_area"
+                      mw.tags = tags
+                      self.writer.add_way(mw)
+                  else:
+                      self.writer.add_way(w)
+
+              def relation(self, r):
+                  if is_reserve(r.tags):
+                      mr = osmium.osm.mutable.Relation(r)
+                      tags = dict(r.tags)
+                      tags["type"] = "multipolygon"
+                      tags["boundary"] = "protected_area"
+                      mr.tags = tags
+                      self.writer.add_relation(mr)
+                  else:
+                      self.writer.add_relation(r)
+
+          writer = osmium.SimpleWriter("gcc-fixed.osm.pbf")
+          handler = ReserveNormalizer(writer)
+          handler.apply_file("gcc-states-latest.osm.pbf")
+          writer.close()
+          EOF
 
           URL_XML="https://raw.githubusercontent.com/mapsforge/mapsforge/master/mapsforge-map-writer/src/main/config/tag-mapping.xml"
           if ! curl -4 -fSL --http1.1 --retry 6 --retry-delay 5 --retry-all-errors \
@@ -135,14 +186,14 @@ jobs:
           JAVACMD_OPTIONS: "-Xmx6G"
         run: |
           $OSMOSIS_BIN \
-            --read-pbf file=gcc-states-latest.osm.pbf \
+            --read-pbf file=gcc-fixed.osm.pbf \
             --mapfile-writer \
               file=darb-alsahara-gcc.map \
               tag-conf-file=tag-mapping-custom.xml \
               preferred-languages=ar,en \
               type=hd \
               threads=4 \
-              simplification-factor=0.5 \
+              simplification-factor=0.0 \
               zoom-interval-conf=5,0,6,8,7,9,11,10,12,15,13,21
           test -s darb-alsahara-gcc.map
           ls -lh darb-alsahara-gcc.map
