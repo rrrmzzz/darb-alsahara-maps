@@ -79,33 +79,43 @@ jobs:
           way_tags = ways.findall(f".//{{{NS}}}osm-tag")
           for tag in way_tags:
               k, v = tag.attrib.get("key"), tag.attrib.get("value")
-              if (k, v) in [("natural", "sand"), ("natural", "beach"), ("natural", "scree")]:
-                  tag.attrib["zoom-appear"] = "6"
-              elif (k, v) in [("boundary", "protected_area"), ("leisure", "nature_reserve")]:
-                  tag.attrib["zoom-appear"] = "7"
+              if (k, v) in [
+                  ("natural", "sand"),
+                  ("natural", "beach"),
+                  ("natural", "scree"),
+                  ("boundary", "protected_area"),
+                  ("boundary", "national_park"),
+                  ("leisure", "nature_reserve"),
+              ]:
+                  tag.attrib["zoom-appear"] = "5"
               elif (k, v) == ("natural", "valley"):
-                  tag.attrib["zoom-appear"] = "9"
+                  tag.attrib["zoom-appear"] = "8"
+              elif (k, v) == ("highway", "track"):
+                  tag.attrib["zoom-appear"] = "11"
 
           for k, v in [
               ("natural", "desert"),
               ("natural", "dune"),
               ("landcover", "sand"),
               ("surface", "sand"),
+              ("boundary", "national_park"),
           ]:
               if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in way_tags):
                   ET.SubElement(ways, f"{{{NS}}}osm-tag", {
-                      "key": k, "value": v, "zoom-appear": "6"
+                      "key": k, "value": v, "zoom-appear": "5"
                   })
 
           poi_tags = pois.findall(f".//{{{NS}}}osm-tag")
           for tag in poi_tags:
               k, v = tag.attrib.get("key"), tag.attrib.get("value")
               if (k, v) in [("place", "locality"), ("natural", "valley")]:
-                  tag.attrib["zoom-appear"] = "9"
+                  tag.attrib["zoom-appear"] = "8"
+              elif (k, v) in [("boundary", "protected_area"), ("boundary", "national_park"), ("leisure", "nature_reserve")]:
+                  tag.attrib["zoom-appear"] = "6"
           for k, v in [("natural", "desert"), ("natural", "dune")]:
               if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in poi_tags):
                   ET.SubElement(pois, f"{{{NS}}}osm-tag", {
-                      "key": k, "value": v, "zoom-appear": "8"
+                      "key": k, "value": v, "zoom-appear": "7"
                   })
 
           tree.write("tag-mapping-custom.xml", encoding="utf-8", xml_declaration=True)
@@ -124,7 +134,8 @@ jobs:
               preferred-languages=ar,en \
               type=hd \
               threads=4 \
-              zoom-interval-conf=5,0,7,10,8,11,14,12,21
+              simplification-factor=1.5 \
+              zoom-interval-conf=5,0,6,8,7,9,11,10,12,15,13,21
           test -s darb-alsahara-gcc.map
           ls -lh darb-alsahara-gcc.map
 
