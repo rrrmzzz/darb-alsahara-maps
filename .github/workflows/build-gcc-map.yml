@@ -99,6 +99,14 @@ jobs:
               ("landcover", "sand"),
               ("surface", "sand"),
               ("boundary", "national_park"),
+              ("landuse", "conservation"),
+              ("protect_class", "1a"),
+              ("protect_class", "1b"),
+              ("protect_class", "2"),
+              ("protect_class", "3"),
+              ("protect_class", "4"),
+              ("protect_class", "5"),
+              ("protect_class", "6"),
           ]:
               if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in way_tags):
                   ET.SubElement(ways, f"{{{NS}}}osm-tag", {
