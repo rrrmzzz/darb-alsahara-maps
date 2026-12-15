@@ -24,7 +24,7 @@ jobs:
 
       - name: Install Osmosis, Pyosmium and Mapsforge Map-Writer
         run: |
-          sudo apt-get update && sudo apt-get install -y python3-osmium
+          python3 -m pip install --quiet --break-system-packages osmium || pip3 install --quiet osmium
           mkdir -p osmosis ~/.openstreetmap/osmosis/plugins
           if curl -4 -fsSL --retry 6 --retry-delay 5 --retry-all-errors -o osmosis.zip \
             "https://github.com/openstreetmap/osmosis/releases/download/0.49.2/osmosis-0.49.2.zip"; then
@@ -37,7 +37,7 @@ jobs:
             chmod +x osmosis/bin/osmosis
             echo "OSMOSIS_BIN=./osmosis/bin/osmosis" >> $GITHUB_ENV
           else
-            sudo apt-get install -y osmosis
+            sudo apt-get update && sudo apt-get install -y osmosis
             echo "OSMOSIS_BIN=osmosis" >> $GITHUB_ENV
           fi
 
