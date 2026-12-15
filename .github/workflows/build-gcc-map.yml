@@ -102,11 +102,16 @@ jobs:
                   else:
                       self.writer.add_relation(r)
 
-          writer = osmium.SimpleWriter("gcc-fixed.osm.pbf")
+          reader = osmium.io.Reader("gcc-states-latest.osm.pbf")
+          header = reader.header()
+          reader.close()
+
+          writer = osmium.SimpleWriter("gcc-fixed.osm.pbf", header=header)
           handler = ReserveNormalizer(writer)
           handler.apply_file("gcc-states-latest.osm.pbf")
           writer.close()
           EOF
+          rm -f gcc-states-latest.osm.pbf
 
           URL_XML="https://raw.githubusercontent.com/mapsforge/mapsforge/master/mapsforge-map-writer/src/main/config/tag-mapping.xml"
           if ! curl -4 -fSL --http1.1 --retry 6 --retry-delay 5 --retry-all-errors \
@@ -149,7 +154,6 @@ jobs:
               ("natural", "dune"),
               ("landcover", "sand"),
               ("surface", "sand"),
-              ("boundary", "national_park"),
               ("landuse", "conservation"),
               ("protect_class", "1a"),
               ("protect_class", "1b"),
