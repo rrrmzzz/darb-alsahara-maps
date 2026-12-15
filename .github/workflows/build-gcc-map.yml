@@ -134,7 +134,7 @@ jobs:
               preferred-languages=ar,en \
               type=hd \
               threads=4 \
-              simplification-factor=1.5 \
+              simplification-factor=0.5 \
               zoom-interval-conf=5,0,6,8,7,9,11,10,12,15,13,21
           test -s darb-alsahara-gcc.map
           ls -lh darb-alsahara-gcc.map
