@@ -1,6 +1,9 @@
 name: Build Offline Routing (GraphHopper)
 
 on:
+  schedule:
+    - cron: "0 4 * * 5"   # دول الخليج أسبوعياً (الجمعة 7:00 صباحاً بتوقيت الرياض)
+    - cron: "0 5 1 * *"   # باقي الدول شهرياً (يوم 1 الساعة 8:00 صباحاً بتوقيت الرياض)
   workflow_dispatch:
     inputs:
       batch:
@@ -30,9 +33,17 @@ jobs:
       - id: set
         shell: bash
         run: |
-          if [ "${{ inputs.batch }}" = "gcc_only" ]; then
+          if [ -n "${{ inputs.batch }}" ]; then
+            BATCH="${{ inputs.batch }}"
+          elif [ "${{ github.event.schedule }}" = "0 5 1 * *" ]; then
+            BATCH="arab_and_travel"
+          else
+            BATCH="gcc_only"
+          fi
+
+          if [ "$BATCH" = "gcc_only" ]; then
             echo 'regions=[{"id":"gcc","pbf":"asia/gcc-states-latest.osm.pbf"}]' >> "$GITHUB_OUTPUT"
-          elif [ "${{ inputs.batch }}" = "custom" ]; then
+          elif [ "$BATCH" = "custom" ]; then
             P="${{ inputs.custom_geofabrik_path }}"
             ID=$(basename "$P" | sed 's/-latest\.osm\.pbf$//' | sed 's/\.osm\.pbf$//')
             echo "regions=[{\"id\":\"${ID}\",\"pbf\":\"${P}-latest.osm.pbf\"}]" >> "$GITHUB_OUTPUT"
