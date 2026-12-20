@@ -1,0 +1,126 @@
+name: Build Offline Routing (GraphHopper)
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch:
+        description: "Choose what to build"
+        type: choice
+        required: true
+        default: gcc_only
+        options:
+          - gcc_only
+          - arab_and_travel
+          - custom
+      custom_geofabrik_path:
+        description: "Only for custom (e.g. europe/france or asia/japan)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  prepare-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      regions: ${{ steps.set.outputs.regions }}
+    steps:
+      - id: set
+        shell: bash
+        run: |
+          if [ "${{ inputs.batch }}" = "gcc_only" ]; then
+            echo 'regions=[{"id":"gcc","pbf":"asia/gcc-states-latest.osm.pbf"}]' >> "$GITHUB_OUTPUT"
+          elif [ "${{ inputs.batch }}" = "custom" ]; then
+            P="${{ inputs.custom_geofabrik_path }}"
+            ID=$(basename "$P" | sed 's/-latest\.osm\.pbf$//' | sed 's/\.osm\.pbf$//')
+            echo "regions=[{\"id\":\"${ID}\",\"pbf\":\"${P}-latest.osm.pbf\"}]" >> "$GITHUB_OUTPUT"
+          else
+            echo 'regions=[
+              {"id":"gcc","pbf":"asia/gcc-states-latest.osm.pbf"},
+              {"id":"egypt","pbf":"africa/egypt-latest.osm.pbf"},
+              {"id":"jordan","pbf":"asia/jordan-latest.osm.pbf"},
+              {"id":"iraq","pbf":"asia/iraq-latest.osm.pbf"},
+              {"id":"yemen","pbf":"asia/yemen-latest.osm.pbf"},
+              {"id":"lebanon","pbf":"asia/lebanon-latest.osm.pbf"},
+              {"id":"syria","pbf":"asia/syria-latest.osm.pbf"},
+              {"id":"morocco","pbf":"africa/morocco-latest.osm.pbf"},
+              {"id":"tunisia","pbf":"africa/tunisia-latest.osm.pbf"},
+              {"id":"algeria","pbf":"africa/algeria-latest.osm.pbf"},
+              {"id":"libya","pbf":"africa/libya-latest.osm.pbf"},
+              {"id":"sudan","pbf":"africa/sudan-latest.osm.pbf"},
+              {"id":"turkey","pbf":"europe/turkey-latest.osm.pbf"},
+              {"id":"georgia","pbf":"europe/georgia-latest.osm.pbf"},
+              {"id":"azerbaijan","pbf":"asia/azerbaijan-latest.osm.pbf"},
+              {"id":"bosnia","pbf":"europe/bosnia-herzegovina-latest.osm.pbf"},
+              {"id":"malaysia","pbf":"asia/malaysia-singapore-brunei-latest.osm.pbf"},
+              {"id":"indonesia","pbf":"asia/indonesia-latest.osm.pbf"},
+              {"id":"thailand","pbf":"asia/thailand-latest.osm.pbf"}
+            ]' | tr -d '\n' >> "$GITHUB_OUTPUT"
+            echo "" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-graph:
+    needs: prepare-matrix
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        region: ${{ fromJson(needs.prepare-matrix.outputs.regions) }}
+    steps:
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Download GraphHopper 11.1 & PBF
+        env:
+          PBF_URL: https://download.geofabrik.de/${{ matrix.region.pbf }}
+        run: |
+          mkdir -p work/gh-cache
+          curl -fL "https://github.com/graphhopper/graphhopper/releases/download/11.1/graphhopper-web-11.1.jar" -o work/graphhopper.jar
+          curl -fL "$PBF_URL" -o work/region.osm.pbf
+
+      - name: Create GraphHopper Config
+        run: |
+          cat > work/config.yml << 'EOF'
+          graphhopper:
+            datareader.file: work/region.osm.pbf
+            graph.location: work/gh-cache
+            graph.encoded_values: road_class,road_environment,max_speed,road_access,surface,car_access,car_average_speed
+            profiles:
+              - name: car
+                turn_costs:
+                  vehicle_types: [motorcar, motor_vehicle]
+                  u_turn_costs: 60
+                custom_model_files: [car.json]
+            profiles_ch:
+              - profile: car
+            prepare.ch.weightings: fastest
+            import.osm.ignored_highways: footway,cycleway,path,pedestrian,steps,bridleway
+          EOF
+
+      - name: Import Routing Graph
+        run: |
+          java -Xmx12g -jar work/graphhopper.jar import work/config.yml
+
+      - name: Zip GraphHopper Folder
+        env:
+          ID: ${{ matrix.region.id }}
+        run: |
+          cd work/gh-cache
+          zip -r "../${ID}-gh.zip" .
+          ls -lh "../${ID}-gh.zip"
+
+      - name: Upload to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ID: ${{ matrix.region.id }}
+        run: |
+          if ! gh release view routing-latest >/dev/null 2>&1; then
+            gh release create routing-latest --title "Offline Routing (GraphHopper 11.1)" --notes "Prebuilt offline car routing graphs with oneway & turn restrictions."
+          fi
+          gh release upload routing-latest "work/${ID}-gh.zip" --clobber
