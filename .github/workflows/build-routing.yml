@@ -117,9 +117,10 @@ jobs:
       - name: Upload to GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           ID: ${{ matrix.region.id }}
         run: |
-          if ! gh release view routing-latest >/dev/null 2>&1; then
-            gh release create routing-latest --title "Offline Routing (GraphHopper 11.1)" --notes "Prebuilt offline car routing graphs with oneway & turn restrictions."
+          if ! gh release view routing-latest --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release create routing-latest --repo "$GH_REPO" --title "Offline Routing (GraphHopper 11.1)" --notes "Prebuilt offline car routing graphs with oneway & turn restrictions."
           fi
-          gh release upload routing-latest "work/${ID}-gh.zip" --clobber
+          gh release upload routing-latest "work/${ID}-gh.zip" --repo "$GH_REPO" --clobber
