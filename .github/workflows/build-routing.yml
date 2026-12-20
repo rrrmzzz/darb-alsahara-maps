@@ -99,7 +99,6 @@ jobs:
                 custom_model_files: [car.json]
             profiles_ch:
               - profile: car
-            prepare.ch.weightings: fastest
             import.osm.ignored_highways: footway,cycleway,path,pedestrian,steps,bridleway
           EOF
 
