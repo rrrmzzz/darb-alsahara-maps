@@ -47,6 +47,7 @@ permissions:
 jobs:
   build-contours:
     runs-on: ubuntu-latest
+    timeout-minutes: 180
     steps:
       - name: Set up Java 17 & Python
         uses: actions/setup-java@v5
@@ -84,6 +85,7 @@ jobs:
           mkdir -p hgt out
           python3 - << 'EOF'
           import os, subprocess
+          from concurrent.futures import ThreadPoolExecutor
 
           BBOXES = {
               "gcc": (34, 16, 60, 32),
@@ -109,21 +111,27 @@ jobs:
 
           region = os.environ["REGION"]
           min_lon, min_lat, max_lon, max_lat = BBOXES[region]
-          ok = 0
-          for lat in range(min_lat, max_lat):
+          coords = [(lat, lon) for lat in range(min_lat, max_lat) for lon in range(min_lon, max_lon)]
+
+          def fetch(item):
+              lat, lon = item
               ns = "N" if lat >= 0 else "S"
-              for lon in range(min_lon, max_lon):
-                  ew = "E" if lon >= 0 else "W"
-                  folder = f"{ns}{abs(lat):02d}"
-                  name = f"{folder}{ew}{abs(lon):03d}.hgt"
-                  url = f"https://s3.amazonaws.com/elevation-tiles-prod/skadi/{folder}/{name}.gz"
-                  gz = f"hgt/{name}.gz"
-                  res = subprocess.run(["curl", "-4", "-fsSL", "--retry", "3", "-o", gz, url])
-                  if res.returncode == 0 and os.path.exists(gz) and os.path.getsize(gz) > 1000:
-                      subprocess.run(["gunzip", "-f", gz], check=True)
-                      ok += 1
-                  elif os.path.exists(gz):
-                      os.remove(gz)
+              ew = "E" if lon >= 0 else "W"
+              folder = f"{ns}{abs(lat):02d}"
+              name = f"{folder}{ew}{abs(lon):03d}.hgt"
+              url = f"https://s3.amazonaws.com/elevation-tiles-prod/skadi/{folder}/{name}.gz"
+              gz = f"hgt/{name}.gz"
+              res = subprocess.run(["curl", "-4", "-fsSL", "--retry", "3", "-o", gz, url])
+              if res.returncode == 0 and os.path.exists(gz) and os.path.getsize(gz) > 1000:
+                  subprocess.run(["gunzip", "-f", gz], check=True)
+                  return 1
+              if os.path.exists(gz):
+                  os.remove(gz)
+              return 0
+
+          with ThreadPoolExecutor(max_workers=8) as ex:
+              ok = sum(ex.map(fetch, coords))
+
           print(f"Downloaded {ok} 30m SRTM tiles for {region}")
           assert ok > 0, "No elevation tiles downloaded!"
           EOF
@@ -142,13 +150,15 @@ jobs:
             --max-nodes-per-tile=0 \
             --max-nodes-per-way=1000 \
             --output-prefix=out/contours \
-            -j 2 \
+            -j 4 \
             hgt/*.hgt
 
           cat << 'XML' > tag-mapping-contours.xml
           <?xml version="1.0" encoding="UTF-8"?>
           <tag-mapping xmlns="http://mapsforge.org/tag-mapping"
-            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+            default-zoom-appear="16"
+            profile-name="contours-profile">
             <pois/>
             <ways>
               <osm-tag key="contour" value="elevation" zoom-appear="10"/>
