@@ -54,11 +54,11 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Install Tools (phyghtmap, Osmosis, Mapsforge)
+      - name: Install Tools (pyhgtmap, Osmosis, Mapsforge)
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gzip curl unzip
-          python3 -m pip install --quiet --break-system-packages phyghtmap numpy || pip3 install --quiet phyghtmap numpy
+          python3 -m pip install --quiet --break-system-packages pyhgtmap numpy || pip3 install --quiet pyhgtmap numpy
 
           mkdir -p osmosis ~/.openstreetmap/osmosis/plugins
           if curl -4 -fsSL --retry 6 --retry-delay 5 --retry-all-errors -o osmosis.zip \
@@ -134,7 +134,7 @@ jobs:
             STEP=20; CAT="100,100"
           fi
 
-          phyghtmap \
+          pyhgtmap \
             -s $STEP \
             -c $CAT \
             --no-zero-contour \
