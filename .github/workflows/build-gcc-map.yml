@@ -132,54 +132,90 @@ jobs:
           pois = root.find(f"{{{NS}}}pois")
           assert ways is not None and pois is not None, "Invalid tag-mapping.xml structure"
 
-          way_tags = ways.findall(f".//{{{NS}}}osm-tag")
-          for tag in way_tags:
-              k, v = tag.attrib.get("key"), tag.attrib.get("value")
-              if (k, v) in [
-                  ("natural", "sand"),
-                  ("natural", "beach"),
-                  ("natural", "scree"),
-                  ("boundary", "protected_area"),
-                  ("boundary", "national_park"),
-                  ("leisure", "nature_reserve"),
-              ]:
-                  tag.attrib["zoom-appear"] = "5"
-              elif (k, v) == ("natural", "valley"):
-                  tag.attrib["zoom-appear"] = "8"
-              elif (k, v) == ("highway", "track"):
-                  tag.attrib["zoom-appear"] = "11"
+          def ensure_tag(parent, key, value, zoom):
+              for t in parent.findall(f".//{{{NS}}}osm-tag"):
+                  if t.attrib.get("key") == key and t.attrib.get("value") == value:
+                      t.attrib["zoom-appear"] = str(zoom)
+                      return
+              ET.SubElement(parent, f"{{{NS}}}osm-tag", {
+                  "key": key, "value": value, "zoom-appear": str(zoom)
+              })
 
-          for k, v in [
-              ("natural", "desert"),
-              ("natural", "dune"),
-              ("landcover", "sand"),
-              ("surface", "sand"),
-              ("landuse", "conservation"),
-              ("protect_class", "1a"),
-              ("protect_class", "1b"),
-              ("protect_class", "2"),
-              ("protect_class", "3"),
-              ("protect_class", "4"),
-              ("protect_class", "5"),
-              ("protect_class", "6"),
-          ]:
-              if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in way_tags):
-                  ET.SubElement(ways, f"{{{NS}}}osm-tag", {
-                      "key": k, "value": v, "zoom-appear": "5"
-                  })
+          # --- WAYS: الصحراء، المحميات، الطرق، الوديان، الكهرباء، السكك، المساجد ---
+          way_defs = [
+              # الصحراء والمحميات والتضاريس
+              ("natural", "sand", 5), ("natural", "desert", 5), ("natural", "dune", 5),
+              ("natural", "beach", 5), ("natural", "scree", 5), ("landcover", "sand", 5),
+              ("surface", "sand", 5), ("natural", "valley", 8), ("natural", "cliff", 11),
+              ("natural", "wetland", 10), ("waterway", "wadi", 10), ("waterway", "drystream", 11),
+              ("waterway", "stream", 11), ("waterway", "river", 8),
+              ("boundary", "protected_area", 5), ("boundary", "national_park", 5),
+              ("leisure", "nature_reserve", 5), ("landuse", "conservation", 5),
+              ("protect_class", "1a", 5), ("protect_class", "1b", 5), ("protect_class", "2", 5),
+              ("protect_class", "3", 5), ("protect_class", "4", 5), ("protect_class", "5", 5),
+              ("protect_class", "6", 5),
+              # الطرق البرية والتقاطعات والسكك والمطارات
+              ("highway", "track", 11), ("highway", "path", 12), ("ford", "yes", 11),
+              ("ford", "stepping_stones", 11), ("railway", "rail", 8),
+              ("aeroway", "aerodrome", 8), ("aeroway", "runway", 10),
+              # أبراج وخطوط الكهرباء
+              ("power", "line", 10), ("power", "minor_line", 12),
+              ("power", "substation", 12),
+              # المساجد والمصليات (كمباني/مضلعات)
+              ("building", "mosque", 13), ("amenity", "place_of_worship", 13),
+              ("religion", "muslim", 13), ("place_of_worship", "musalla", 14),
+          ]
+          for k, v, z in way_defs:
+              ensure_tag(ways, k, v, z)
 
-          poi_tags = pois.findall(f".//{{{NS}}}osm-tag")
-          for tag in poi_tags:
-              k, v = tag.attrib.get("key"), tag.attrib.get("value")
-              if (k, v) in [("place", "locality"), ("natural", "valley")]:
-                  tag.attrib["zoom-appear"] = "8"
-              elif (k, v) in [("boundary", "protected_area"), ("boundary", "national_park"), ("leisure", "nature_reserve")]:
-                  tag.attrib["zoom-appear"] = "6"
-          for k, v in [("natural", "desert"), ("natural", "dune")]:
-              if not any(t.attrib.get("key") == k and t.attrib.get("value") == v for t in poi_tags):
-                  ET.SubElement(pois, f"{{{NS}}}osm-tag", {
-                      "key": k, "value": v, "zoom-appear": "7"
-                  })
+          # --- POIS: أبراج الاتصالات، الكهرباء، الآبار، القمم، المساجد، خدمات المدينة ---
+          poi_defs = [
+              # الأماكن والمحميات والطبيعة
+              ("place", "locality", 8), ("natural", "valley", 8),
+              ("natural", "desert", 7), ("natural", "dune", 7),
+              ("natural", "peak", 9), ("natural", "saddle", 11),
+              ("natural", "spring", 11), ("natural", "cave_entrance", 12),
+              ("boundary", "protected_area", 6), ("boundary", "national_park", 6),
+              ("leisure", "nature_reserve", 6),
+              # أبراج الاتصالات والإنقاذ والمياه (أولوية قصوى للبر)
+              ("man_made", "tower", 11), ("man_made", "mast", 11),
+              ("man_made", "communications_tower", 11),
+              ("tower:type", "communication", 11),
+              ("communication:mobile_phone", "yes", 11),
+              ("man_made", "water_well", 11), ("man_made", "water_tower", 12),
+              ("man_made", "storage_tank", 13),
+              # أبراج الكهرباء وتقاطعات الوديان والسكك
+              ("power", "tower", 12), ("power", "pole", 13),
+              ("power", "substation", 12),
+              ("ford", "yes", 11), ("ford", "stepping_stones", 11),
+              ("railway", "level_crossing", 12), ("railway", "station", 11),
+              # المساجد والمصليات
+              ("amenity", "place_of_worship", 13), ("religion", "muslim", 13),
+              ("building", "mosque", 13), ("place_of_worship", "musalla", 14),
+              # النقل والسيارات
+              ("amenity", "fuel", 11), ("amenity", "parking", 14),
+              ("amenity", "car_repair", 13), ("amenity", "car_wash", 14),
+              ("shop", "car_repair", 13), ("shop", "tyres", 13),
+              # المطاعم والمقاهي
+              ("amenity", "restaurant", 14), ("amenity", "cafe", 14),
+              ("amenity", "fast_food", 14), ("shop", "bakery", 14),
+              # البنوك والصرافات
+              ("amenity", "bank", 14), ("amenity", "atm", 14),
+              # التسوق والصحة والطوارئ
+              ("shop", "supermarket", 13), ("shop", "convenience", 14),
+              ("shop", "mall", 13), ("amenity", "pharmacy", 13),
+              ("amenity", "hospital", 11), ("amenity", "clinic", 13),
+              ("amenity", "doctors", 14), ("amenity", "police", 13),
+              ("amenity", "fire_station", 13),
+              # السياحة والتخييم والمطارات والآثار
+              ("aeroway", "aerodrome", 8), ("aeroway", "helipad", 11),
+              ("tourism", "camp_site", 11), ("tourism", "viewpoint", 12),
+              ("tourism", "attraction", 12), ("tourism", "hotel", 13),
+              ("historic", "ruins", 12), ("historic", "archaeological_site", 12),
+              ("historic", "fort", 12), ("historic", "castle", 12),
+          ]
+          for k, v, z in poi_defs:
+              ensure_tag(pois, k, v, z)
 
           tree.write("tag-mapping-custom.xml", encoding="utf-8", xml_declaration=True)
           ET.parse("tag-mapping-custom.xml")
