@@ -1,0 +1,183 @@
+name: Build Offline Contour Maps (30m SRTM)
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "اختر المنطقة/الدولة لتوليد خطوط الكنتور (30م)"
+        required: true
+        default: "gcc"
+        type: choice
+        options:
+          - gcc
+          - jordan
+          - egypt
+          - iraq
+          - yemen
+          - lebanon
+          - syria
+          - morocco
+          - tunisia
+          - algeria
+          - libya
+          - sudan
+          - turkey
+          - georgia
+          - azerbaijan
+          - bosnia
+          - malaysia
+          - indonesia
+          - thailand
+      detail:
+        description: "دقة الفاصل الرأسي (10m = دقة صورة الزلفي، 20m = حجم أخف)"
+        required: true
+        default: "10m_50m"
+        type: choice
+        options:
+          - 10m_50m
+          - 20m_100m
+
+concurrency:
+  group: build-contours-${{ inputs.region }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-contours:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Java 17 & Python
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Tools (phyghtmap, Osmosis, Mapsforge)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gzip curl unzip
+          python3 -m pip install --quiet --break-system-packages phyghtmap numpy || pip3 install --quiet phyghtmap numpy
+
+          mkdir -p osmosis ~/.openstreetmap/osmosis/plugins
+          if curl -4 -fsSL --retry 6 --retry-delay 5 --retry-all-errors -o osmosis.zip \
+            "https://github.com/openstreetmap/osmosis/releases/download/0.49.2/osmosis-0.49.2.zip"; then
+            unzip -q osmosis.zip -d osmosis_tmp
+            if [ -d osmosis_tmp/bin ]; then mv osmosis_tmp/* osmosis/; else mv osmosis_tmp/*/* osmosis/; fi
+            chmod +x osmosis/bin/osmosis
+            echo "OSMOSIS_BIN=./osmosis/bin/osmosis" >> $GITHUB_ENV
+          else
+            sudo apt-get install -y osmosis
+            echo "OSMOSIS_BIN=osmosis" >> $GITHUB_ENV
+          fi
+
+          curl -4 -fsSL --retry 6 --retry-delay 5 --retry-all-errors \
+            -o ~/.openstreetmap/osmosis/plugins/mapsforge-map-writer.jar \
+            "https://repo.maven.apache.org/maven2/org/mapsforge/mapsforge-map-writer/0.25.0/mapsforge-map-writer-0.25.0-jar-with-dependencies.jar"
+
+      - name: Download 30m SRTM Tiles & Generate Contours
+        env:
+          REGION: ${{ inputs.region }}
+          DETAIL: ${{ inputs.detail }}
+        run: |
+          mkdir -p hgt out
+          python3 - << 'EOF'
+          import os, subprocess
+
+          BBOXES = {
+              "gcc": (34, 16, 60, 32),
+              "jordan": (34, 29, 40, 34),
+              "egypt": (24, 21, 37, 32),
+              "iraq": (38, 29, 49, 38),
+              "yemen": (42, 12, 55, 19),
+              "lebanon": (35, 33, 37, 35),
+              "syria": (35, 32, 43, 38),
+              "morocco": (-13, 27, -1, 36),
+              "tunisia": (7, 30, 12, 38),
+              "algeria": (-9, 18, 12, 37),
+              "libya": (9, 19, 26, 34),
+              "sudan": (21, 8, 39, 23),
+              "turkey": (25, 35, 45, 43),
+              "georgia": (39, 40, 47, 44),
+              "azerbaijan": (44, 38, 51, 42),
+              "bosnia": (15, 42, 20, 46),
+              "malaysia": (99, 0, 120, 8),
+              "indonesia": (95, -11, 141, 6),
+              "thailand": (97, 5, 106, 21),
+          }
+
+          region = os.environ["REGION"]
+          min_lon, min_lat, max_lon, max_lat = BBOXES[region]
+          ok = 0
+          for lat in range(min_lat, max_lat):
+              ns = "N" if lat >= 0 else "S"
+              for lon in range(min_lon, max_lon):
+                  ew = "E" if lon >= 0 else "W"
+                  folder = f"{ns}{abs(lat):02d}"
+                  name = f"{folder}{ew}{abs(lon):03d}.hgt"
+                  url = f"https://s3.amazonaws.com/elevation-tiles-prod/skadi/{folder}/{name}.gz"
+                  gz = f"hgt/{name}.gz"
+                  res = subprocess.run(["curl", "-4", "-fsSL", "--retry", "3", "-o", gz, url])
+                  if res.returncode == 0 and os.path.exists(gz) and os.path.getsize(gz) > 1000:
+                      subprocess.run(["gunzip", "-f", gz], check=True)
+                      ok += 1
+                  elif os.path.exists(gz):
+                      os.remove(gz)
+          print(f"Downloaded {ok} 30m SRTM tiles for {region}")
+          assert ok > 0, "No elevation tiles downloaded!"
+          EOF
+
+          if [ "$DETAIL" = "10m_50m" ]; then
+            STEP=10; CAT="100,50"
+          else
+            STEP=20; CAT="100,100"
+          fi
+
+          phyghtmap \
+            -s $STEP \
+            -c $CAT \
+            --no-zero-contour \
+            --pbf \
+            --max-nodes-per-tile=0 \
+            --max-nodes-per-way=1000 \
+            --output-prefix=out/contours \
+            -j 2 \
+            hgt/*.hgt
+
+          cat << 'XML' > tag-mapping-contours.xml
+          <?xml version="1.0" encoding="UTF-8"?>
+          <tag-mapping xmlns="http://mapsforge.org/tag-mapping"
+            xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+            <pois/>
+            <ways>
+              <osm-tag key="contour" value="elevation" zoom-appear="10"/>
+              <osm-tag key="contour_ext" value="elevation_major" zoom-appear="10"/>
+              <osm-tag key="contour_ext" value="elevation_medium" zoom-appear="11"/>
+              <osm-tag key="contour_ext" value="elevation_minor" zoom-appear="12"/>
+            </ways>
+          </tag-mapping>
+          XML
+
+      - name: Compile Contours .map File
+        env:
+          JAVACMD_OPTIONS: "-Xmx6G"
+          REGION: ${{ inputs.region }}
+        run: |
+          PBF=$(ls out/contours*.osm.pbf | head -n 1)
+          $OSMOSIS_BIN \
+            --read-pbf file="$PBF" \
+            --mapfile-writer \
+              file="${REGION}-contours.map" \
+              tag-conf-file=tag-mapping-contours.xml \
+              type=hd \
+              threads=4 \
+              zoom-interval-conf=10,10,11,12,12,14,15,15,21
+          ls -lh "${REGION}-contours.map"
+
+      - name: Publish Contours to GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: contours-latest
+          name: Darb Al-Sahara Offline Contours (30m SRTM)
+          files: ${{ inputs.region }}-contours.map
