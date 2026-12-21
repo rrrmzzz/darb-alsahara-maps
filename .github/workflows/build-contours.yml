@@ -29,7 +29,7 @@ on:
           - indonesia
           - thailand
       detail:
-        description: "دقة الفاصل الرأسي (10m = دقة صورة الزلفي، 20m = حجم أخف)"
+        description: "دقة الفاصل الرأسي (10m = دقة عالية، 20m = حجم أخف)"
         required: true
         default: "10m_50m"
         type: choice
