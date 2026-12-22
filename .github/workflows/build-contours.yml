@@ -6,10 +6,14 @@ on:
       region:
         description: "اختر المنطقة/الدولة لتوليد خطوط الكنتور (30م)"
         required: true
-        default: "gcc"
+        default: "saudi_central"
         type: choice
         options:
-          - gcc
+          - saudi_central
+          - saudi_north
+          - saudi_west_south
+          - saudi_east
+          - uae_oman
           - jordan
           - egypt
           - iraq
@@ -29,13 +33,14 @@ on:
           - indonesia
           - thailand
       detail:
-        description: "دقة الفاصل الرأسي (20m_100m مستحسن للخليج، 10m_50m للدول الأصغر)"
+        description: "دقة الفاصل الرأسي (20m_100m متوازن، 10m_50m دقة عالية، 50m_100m خفيف جداً)"
         required: true
         default: "20m_100m"
         type: choice
         options:
           - 20m_100m
           - 10m_50m
+          - 50m_100m
 
 concurrency:
   group: build-contours-${{ inputs.region }}
@@ -47,7 +52,7 @@ permissions:
 jobs:
   build-contours:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 120
     steps:
       - name: Set up Java 17 & Python
         uses: actions/setup-java@v5
@@ -88,7 +93,11 @@ jobs:
           from concurrent.futures import ThreadPoolExecutor
 
           BBOXES = {
-              "gcc": (34, 16, 60, 32),
+              "saudi_central": (41, 20, 48, 28),
+              "saudi_north": (34, 26, 44, 32),
+              "saudi_west_south": (36, 16, 46, 26),
+              "saudi_east": (46, 21, 52, 31),
+              "uae_oman": (51, 16, 60, 27),
               "jordan": (34, 29, 40, 34),
               "egypt": (24, 21, 37, 32),
               "iraq": (38, 29, 49, 38),
@@ -138,6 +147,8 @@ jobs:
 
           if [ "$DETAIL" = "10m_50m" ]; then
             STEP=10; CAT="100,50"
+          elif [ "$DETAIL" = "50m_100m" ]; then
+            STEP=50; CAT="200,100"
           else
             STEP=20; CAT="100,100"
           fi
