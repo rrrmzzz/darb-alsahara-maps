@@ -7,8 +7,10 @@ on:
         description: "Region to build transparent WebP hillshade MBTiles"
         required: true
         type: choice
-        default: saudi_central
+        default: saudi_all
         options:
+          - saudi_all
+          - gcc
           - saudi_central
           - saudi_north
           - saudi_west_south
@@ -26,12 +28,12 @@ permissions:
 jobs:
   build-hillshade:
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       max-parallel: 2
       matrix:
-        region: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', github.event.inputs.region)) || fromJSON('["saudi_central","saudi_north","saudi_west_south","saudi_east","uae_oman"]') }}
+        region: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', github.event.inputs.region)) || fromJSON('["saudi_all"]') }}
 
     steps:
       - name: Install GDAL & Tools
@@ -43,6 +45,8 @@ jobs:
         run: |
           REGION="${{ matrix.region }}"
           case "$REGION" in
+            saudi_all)        LAT_MIN=16; LAT_MAX=32; LON_MIN=34; LON_MAX=56 ;;
+            gcc)              LAT_MIN=12; LAT_MAX=32; LON_MIN=34; LON_MAX=60 ;;
             saudi_central)    LAT_MIN=20; LAT_MAX=28; LON_MIN=42; LON_MAX=50 ;;
             saudi_north)      LAT_MIN=26; LAT_MAX=32; LON_MIN=35; LON_MAX=45 ;;
             saudi_west_south) LAT_MIN=16; LAT_MAX=26; LON_MIN=36; LON_MAX=45 ;;
