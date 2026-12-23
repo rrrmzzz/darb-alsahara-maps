@@ -1,0 +1,92 @@
+name: Build Hillshade MBTiles
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "Region to build transparent WebP hillshade MBTiles"
+        required: true
+        type: choice
+        default: saudi_central
+        options:
+          - saudi_central
+          - saudi_north
+          - saudi_west_south
+          - saudi_east
+          - uae_oman
+          - jordan
+          - egypt
+  schedule:
+    # Monthly on the 2nd at 06:00 UTC (09:00 AM Riyadh time)
+    - cron: "0 6 2 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build-hillshade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        region: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', github.event.inputs.region)) || fromJSON('["saudi_central","saudi_north","saudi_west_south","saudi_east","uae_oman"]') }}
+
+    steps:
+      - name: Install GDAL & Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gdal-bin python3-gdal curl gzip
+
+      - name: Download SRTM 30m Tiles (AWS Skadi)
+        run: |
+          REGION="${{ matrix.region }}"
+          case "$REGION" in
+            saudi_central)    LAT_MIN=20; LAT_MAX=28; LON_MIN=42; LON_MAX=50 ;;
+            saudi_north)      LAT_MIN=26; LAT_MAX=32; LON_MIN=35; LON_MAX=45 ;;
+            saudi_west_south) LAT_MIN=16; LAT_MAX=26; LON_MIN=36; LON_MAX=45 ;;
+            saudi_east)       LAT_MIN=19; LAT_MAX=29; LON_MIN=48; LON_MAX=56 ;;
+            uae_oman)         LAT_MIN=16; LAT_MAX=26; LON_MIN=51; LON_MAX=60 ;;
+            jordan)           LAT_MIN=29; LAT_MAX=33; LON_MIN=34; LON_MAX=40 ;;
+            egypt)            LAT_MIN=22; LAT_MAX=32; LON_MIN=24; LON_MAX=37 ;;
+            *) echo "Unknown region: $REGION"; exit 1 ;;
+          esac
+
+          mkdir -p tiles work
+          for lat in $(seq "$LAT_MIN" "$LAT_MAX"); do
+            folder=$(printf "N%02d" "$lat")
+            for lon in $(seq "$LON_MIN" "$LON_MAX"); do
+              tile=$(printf "N%02dE%03d.hgt" "$lat" "$lon")
+              url="https://s3.amazonaws.com/elevation-tiles-prod/skadi/${folder}/${tile}.gz"
+              if curl -fsSL --retry 3 --retry-delay 3 "$url" -o "tiles/${tile}.gz"; then
+                gunzip -f "tiles/${tile}.gz" || rm -f "tiles/${tile}.gz"
+              fi
+            done
+          done
+          ls tiles/*.hgt | wc -l
+
+      - name: Build Transparent WebP Hillshade MBTiles (Z6–Z11)
+        run: |
+          REGION="${{ matrix.region }}"
+          OUT="${REGION}-hillshade.mbtiles"
+
+          gdalbuildvrt work/dem.vrt tiles/*.hgt
+          gdaldem hillshade work/dem.vrt work/hs_raw.tif -z 1.5 -az 315 -alt 45 -compute_edges
+
+          printf "0 0 0 0 115\n120 0 0 0 65\n178 0 0 0 0\n190 0 0 0 0\n255 255 248 225 55\n" > work/ramp.txt
+
+          gdaldem color-relief work/hs_raw.tif work/ramp.txt work/hs_rgba.tif -alpha -co COMPRESS=DEFLATE
+          # Resample to EPSG:3857 at Zoom 11 resolution (~76.437 m/px)
+          gdalwarp -t_srs EPSG:3857 -tr 76.437 76.437 -r bilinear -co COMPRESS=DEFLATE work/hs_rgba.tif work/hs_z11.tif
+          gdal_translate -of MBTiles -co TILE_FORMAT=WEBP -co QUALITY=75 work/hs_z11.tif "$OUT"
+          gdaladdo -r average "$OUT" 2 4 8 16 32
+
+          ls -lh "$OUT"
+
+      - name: Publish to hillshade-latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: hillshade-latest
+          name: "Offline Hillshade MBTiles (Latest)"
+          files: "${{ matrix.region }}-hillshade.mbtiles"
