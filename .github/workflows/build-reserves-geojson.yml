@@ -1,0 +1,151 @@
+name: Build Arab Reserves GeoJSON
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "Arab region to export clean protected-area GeoJSON"
+        required: true
+        type: choice
+        default: arab_world
+        options:
+          - arab_world
+          - saudi_all
+          - gcc
+          - levant
+          - egypt_sudan
+          - maghreb
+  schedule:
+    # Monthly on the 5th at 05:00 UTC (08:00 AM Riyadh time)
+    - cron: "0 5 5 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build-reserves:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        region: ${{ github.event_name == 'workflow_dispatch' && fromJSON(format('["{0}"]', github.event.inputs.region)) || fromJSON('["saudi_all","arab_world"]') }}
+
+    steps:
+      - name: Install Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl jq python3-shapely nodejs npm
+          sudo npm install -g osmtogeojson
+
+      - name: Fetch Protected Areas from Overpass API
+        run: |
+          REGION="${{ matrix.region }}"
+          # BBOX format: south,west,north,east
+          case "$REGION" in
+            saudi_all)   BBOX="16.0,34.4,32.3,55.7" ;;
+            gcc)         BBOX="12.0,34.4,32.3,60.0" ;;
+            levant)      BBOX="29.0,34.0,37.4,48.8" ;;
+            egypt_sudan) BBOX="8.5,21.8,31.9,38.8" ;;
+            maghreb)     BBOX="18.9,-17.2,37.6,25.2" ;;
+            arab_world)  BBOX="8.5,-17.2,37.6,60.0" ;;
+            *) echo "Unknown region: $REGION"; exit 1 ;;
+          esac
+
+          mkdir -p work
+          cat > work/query.overpass << EOF
+          [out:json][timeout:180];
+          (
+            relation["boundary"="protected_area"](${BBOX});
+            way["boundary"="protected_area"](${BBOX});
+            relation["leisure"="nature_reserve"](${BBOX});
+            way["leisure"="nature_reserve"](${BBOX});
+          );
+          out body;
+          >;
+          out skel qt;
+          EOF
+
+          SUCCESS=0
+          for endpoint in \
+            "https://overpass-api.de/api/interpreter" \
+            "https://overpass.kumi.systems/api/interpreter"
+          do
+            echo "Trying Overpass endpoint: $endpoint"
+            if curl -fsSL --retry 2 --retry-delay 10 --max-time 210 \
+                --data-urlencode "data@work/query.overpass" \
+                "$endpoint" -o work/raw.json && jq -e '.elements | length > 0' work/raw.json > /dev/null; then
+              SUCCESS=1
+              break
+            fi
+          done
+
+          if [ "$SUCCESS" -ne 1 ]; then
+            echo "Failed to fetch protected areas for $REGION"
+            exit 1
+          fi
+
+      - name: Convert, Clean & Simplify GeoJSON
+        run: |
+          REGION="${{ matrix.region }}"
+          OUT="${REGION}-reserves.geojson"
+
+          osmtogeojson work/raw.json > work/raw.geojson
+
+          python3 - << PYEOF
+          import json
+          from shapely.geometry import shape, mapping
+
+          with open("work/raw.geojson", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          cleaned = []
+          for feat in data.get("features", []):
+              geom_raw = feat.get("geometry")
+              props = feat.get("properties") or {}
+              if not geom_raw or geom_raw.get("type") not in ("Polygon", "MultiPolygon"):
+                  continue
+              try:
+                  geom = shape(geom_raw)
+                  if not geom.is_valid:
+                      geom = geom.buffer(0)
+                  if geom.is_empty:
+                      continue
+                  geom_s = geom.simplify(0.001, preserve_topology=True)
+                  if geom_s.is_empty or geom_s.area < 0.00005:
+                      continue
+              except Exception:
+                  continue
+
+              name_ar = props.get("name:ar") or props.get("name") or props.get("name:en") or ""
+              name = props.get("name") or name_ar
+              center = geom_s.representative_point()
+
+              cleaned.append({
+                  "type": "Feature",
+                  "properties": {
+                      "id": str(feat.get("id", "")),
+                      "name_ar": name_ar,
+                      "name": name,
+                      "protect_class": str(props.get("protect_class", "")),
+                      "kind": props.get("boundary") or props.get("leisure") or "protected_area",
+                      "center": [round(center.x, 5), round(center.y, 5)]
+                  },
+                  "geometry": mapping(geom_s)
+              })
+
+          with open("${OUT}", "w", encoding="utf-8") as f:
+              json.dump({"type": "FeatureCollection", "features": cleaned}, f, ensure_ascii=False, separators=(",", ":"))
+
+          print(f"Saved ${OUT}: {len(cleaned)} cleaned reserves")
+          PYEOF
+
+          ls -lh "$OUT"
+
+      - name: Publish to reserves-latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: reserves-latest
+          name: "Offline Arab Protected Areas GeoJSON (Latest)"
+          files: "${{ matrix.region }}-reserves.geojson"
