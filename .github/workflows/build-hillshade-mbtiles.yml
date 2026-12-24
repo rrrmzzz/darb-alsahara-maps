@@ -70,15 +70,15 @@ jobs:
           done
           ls tiles/*.hgt | wc -l
 
-      - name: Build Transparent WebP Hillshade MBTiles (Z6–Z11)
+      - name: Build Transparent WebP Hillshade MBTiles (Z6–Z11, Two-Tone Sunlit + Shadow)
         run: |
           REGION="${{ matrix.region }}"
           OUT="${REGION}-hillshade.mbtiles"
 
           gdalbuildvrt work/dem.vrt tiles/*.hgt
-          gdaldem hillshade work/dem.vrt work/hs_raw.tif -z 1.5 -az 315 -alt 45 -compute_edges
+          gdaldem hillshade work/dem.vrt work/hs_raw.tif -z 2.6 -az 315 -alt 40 -compute_edges
 
-          printf "0 0 0 0 115\n120 0 0 0 65\n178 0 0 0 0\n190 0 0 0 0\n255 255 248 225 55\n" > work/ramp.txt
+          printf "0 58 44 28 135\n115 72 55 35 80\n172 0 0 0 0\n188 0 0 0 0\n225 255 250 232 80\n255 255 252 240 135\n" > work/ramp.txt
 
           gdaldem color-relief work/hs_raw.tif work/ramp.txt work/hs_rgba.tif -alpha -co COMPRESS=DEFLATE
           # Resample to EPSG:3857 at Zoom 11 resolution (~76.437 m/px)
