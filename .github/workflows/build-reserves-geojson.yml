@@ -39,22 +39,28 @@ jobs:
           sudo apt-get install -y curl jq python3-shapely nodejs npm
           sudo npm install -g osmtogeojson
 
-      - name: Fetch Protected Areas from Overpass API
+      - name: Fetch Protected Areas (Chunked, Safe User-Agent)
         run: |
           REGION="${{ matrix.region }}"
           # BBOX format: south,west,north,east
           case "$REGION" in
-            saudi_all)   BBOX="16.0,34.4,32.3,55.7" ;;
-            gcc)         BBOX="12.0,34.4,32.3,60.0" ;;
-            levant)      BBOX="29.0,34.0,37.4,48.8" ;;
-            egypt_sudan) BBOX="8.5,21.8,31.9,38.8" ;;
-            maghreb)     BBOX="18.9,-17.2,37.6,25.2" ;;
-            arab_world)  BBOX="8.5,-17.2,37.6,60.0" ;;
+            saudi_all)   BBOXES="16.0,34.4,32.3,55.7" ;;
+            gcc)         BBOXES="12.0,34.4,32.3,60.0" ;;
+            levant)      BBOXES="29.0,34.0,37.4,48.8" ;;
+            egypt_sudan) BBOXES="8.5,21.8,31.9,38.8" ;;
+            maghreb)     BBOXES="18.9,-17.2,37.6,12.0 18.9,12.0,33.5,25.2" ;;
+            arab_world)  BBOXES="12.0,34.4,32.3,60.0 29.0,34.0,37.4,48.8 8.5,21.8,31.9,38.8 18.9,12.0,33.5,25.2 18.9,-17.2,37.6,12.0" ;;
             *) echo "Unknown region: $REGION"; exit 1 ;;
           esac
 
-          mkdir -p work
-          cat > work/query.overpass << EOF
+          mkdir -p work/chunks
+          UA="DarbAlSahara-ReservesBuilder/1.0 (https://github.com/rrrmzzz/darb-alsahara-maps)"
+          IDX=0
+
+          for BBOX in $BBOXES; do
+            IDX=$((IDX + 1))
+            echo "=== Fetching chunk $IDX: $BBOX ==="
+            cat > work/query.overpass << EOF
           [out:json][timeout:180];
           (
             relation["boundary"="protected_area"](${BBOX});
@@ -67,78 +73,109 @@ jobs:
           out skel qt;
           EOF
 
-          SUCCESS=0
-          for endpoint in \
-            "https://overpass-api.de/api/interpreter" \
-            "https://overpass.kumi.systems/api/interpreter"
-          do
-            echo "Trying Overpass endpoint: $endpoint"
-            if curl -fsSL --retry 2 --retry-delay 10 --max-time 210 \
-                --data-urlencode "data@work/query.overpass" \
-                "$endpoint" -o work/raw.json && jq -e '.elements | length > 0' work/raw.json > /dev/null; then
-              SUCCESS=1
-              break
+            OK=0
+            for endpoint in \
+              "https://overpass-api.de/api/interpreter" \
+              "https://lz4.overpass-api.de/api/interpreter" \
+              "https://z.overpass-api.de/api/interpreter" \
+              "https://overpass.kumi.systems/api/interpreter"
+            do
+              echo "Trying: $endpoint"
+              if curl -fsSL --retry 2 --retry-delay 8 --max-time 210 \
+                  -A "$UA" \
+                  -H "Accept: application/json" \
+                  --data-urlencode "data@work/query.overpass" \
+                  "$endpoint" -o "work/chunks/raw_${IDX}.json" && \
+                 jq -e '.elements | length > 0' "work/chunks/raw_${IDX}.json" > /dev/null 2>&1; then
+                echo "Chunk $IDX succeeded via $endpoint ($(jq '.elements | length' work/chunks/raw_${IDX}.json) elements)"
+                OK=1
+                break
+              fi
+            done
+
+            if [ "$OK" -ne 1 ]; then
+              echo "WARNING: Chunk $IDX failed on all endpoints, skipping..."
+              rm -f "work/chunks/raw_${IDX}.json"
             fi
+            sleep 3
           done
 
-          if [ "$SUCCESS" -ne 1 ]; then
-            echo "Failed to fetch protected areas for $REGION"
+          ls -lh work/chunks/
+          if [ "$(ls work/chunks/raw_*.json 2>/dev/null | wc -l)" -eq 0 ]; then
+            echo "ERROR: All chunks failed."
             exit 1
           fi
 
-      - name: Convert, Clean & Simplify GeoJSON
+      - name: Convert, Merge, Deduplicate & Simplify GeoJSON
         run: |
           REGION="${{ matrix.region }}"
           OUT="${REGION}-reserves.geojson"
 
-          osmtogeojson work/raw.json > work/raw.geojson
+          mkdir -p work/geojson
+          for f in work/chunks/raw_*.json; do
+            base=$(basename "$f" .json)
+            echo "Converting $f ..."
+            osmtogeojson "$f" > "work/geojson/${base}.geojson" || true
+          done
 
           python3 - << PYEOF
-          import json
+          import glob, json
           from shapely.geometry import shape, mapping
 
-          with open("work/raw.geojson", "r", encoding="utf-8") as f:
-              data = json.load(f)
-
+          seen_ids = set()
           cleaned = []
-          for feat in data.get("features", []):
-              geom_raw = feat.get("geometry")
-              props = feat.get("properties") or {}
-              if not geom_raw or geom_raw.get("type") not in ("Polygon", "MultiPolygon"):
-                  continue
+
+          for path in sorted(glob.glob("work/geojson/*.geojson")):
               try:
-                  geom = shape(geom_raw)
-                  if not geom.is_valid:
-                      geom = geom.buffer(0)
-                  if geom.is_empty:
-                      continue
-                  geom_s = geom.simplify(0.001, preserve_topology=True)
-                  if geom_s.is_empty or geom_s.area < 0.00005:
-                      continue
+                  with open(path, "r", encoding="utf-8") as f:
+                      data = json.load(f)
               except Exception:
                   continue
 
-              name_ar = props.get("name:ar") or props.get("name") or props.get("name:en") or ""
-              name = props.get("name") or name_ar
-              center = geom_s.representative_point()
+              for feat in data.get("features", []):
+                  fid = str(feat.get("id", ""))
+                  if fid and fid in seen_ids:
+                      continue
+                  geom_raw = feat.get("geometry")
+                  props = feat.get("properties") or {}
+                  if not geom_raw or geom_raw.get("type") not in ("Polygon", "MultiPolygon"):
+                      continue
+                  try:
+                      geom = shape(geom_raw)
+                      if not geom.is_valid:
+                          geom = geom.buffer(0)
+                      if geom.is_empty:
+                          continue
+                      geom_s = geom.simplify(0.001, preserve_topology=True)
+                      if geom_s.is_empty or geom_s.area < 0.00005:
+                          continue
+                  except Exception:
+                      continue
 
-              cleaned.append({
-                  "type": "Feature",
-                  "properties": {
-                      "id": str(feat.get("id", "")),
-                      "name_ar": name_ar,
-                      "name": name,
-                      "protect_class": str(props.get("protect_class", "")),
-                      "kind": props.get("boundary") or props.get("leisure") or "protected_area",
-                      "center": [round(center.x, 5), round(center.y, 5)]
-                  },
-                  "geometry": mapping(geom_s)
-              })
+                  if fid:
+                      seen_ids.add(fid)
+
+                  name_ar = props.get("name:ar") or props.get("name") or props.get("name:en") or ""
+                  name = props.get("name") or name_ar
+                  center = geom_s.representative_point()
+
+                  cleaned.append({
+                      "type": "Feature",
+                      "properties": {
+                          "id": fid,
+                          "name_ar": name_ar,
+                          "name": name,
+                          "protect_class": str(props.get("protect_class", "")),
+                          "kind": props.get("boundary") or props.get("leisure") or "protected_area",
+                          "center": [round(center.x, 5), round(center.y, 5)]
+                      },
+                      "geometry": mapping(geom_s)
+                  })
 
           with open("${OUT}", "w", encoding="utf-8") as f:
               json.dump({"type": "FeatureCollection", "features": cleaned}, f, ensure_ascii=False, separators=(",", ":"))
 
-          print(f"Saved ${OUT}: {len(cleaned)} cleaned reserves")
+          print(f"Saved ${OUT}: {len(cleaned)} unique cleaned reserves")
           PYEOF
 
           ls -lh "$OUT"
