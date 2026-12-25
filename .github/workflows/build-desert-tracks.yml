@@ -1,0 +1,146 @@
+name: Build Desert Tracks GeoJSON
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "Region to extract public OSM GPS traces + custom_tracks/"
+        required: true
+        type: choice
+        default: duwaihi_test
+        options:
+          - duwaihi_test
+          - saudi_central
+          - saudi_north
+          - saudi_east
+          - saudi_west_south
+  schedule:
+    # Monthly on the 8th at 05:00 UTC (08:00 AM Riyadh time)
+    - cron: "0 5 8 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build-tracks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout Repository (for optional custom_tracks/)
+        uses: actions/checkout@v4
+
+      - name: Install Python Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pip
+          python3 -m pip install --break-system-packages requests shapely
+
+      - name: Download Public OSM GPS Traces & Merge custom_tracks/
+        run: |
+          REGION="${{ github.event.inputs.region || 'duwaihi_test' }}"
+          python3 - << PYEOF
+          import glob, json, os, time
+          import xml.etree.ElementTree as ET
+          import requests
+          from shapely.geometry import LineString, mapping
+
+          BBOX_MAP = {
+              "duwaihi_test":     (26.25, 44.50, 26.75, 45.00),
+              "saudi_central":    (23.50, 44.00, 27.50, 48.00),
+              "saudi_north":      (27.00, 36.00, 31.50, 44.00),
+              "saudi_east":       (22.00, 47.50, 28.00, 52.00),
+              "saudi_west_south": (17.00, 38.00, 24.00, 44.00),
+          }
+
+          lat_min, lon_min, lat_max, lon_max = BBOX_MAP["${REGION}"]
+          step = 0.25  # Max OSM trackpoints bbox size (0.25 deg x 0.25 deg)
+          headers = {"User-Agent": "DarbAlSahara-TracksBuilder/1.0 (https://github.com/rrrmzzz/darb-alsahara-maps)"}
+          features = []
+
+          def extract_gpx_lines(xml_bytes, source_label):
+              lines = []
+              try:
+                  root = ET.fromstring(xml_bytes)
+              except Exception:
+                  return lines
+              ns_free = lambda tag: tag.split("}", 1)[-1]
+              for trkseg in root.iter():
+                  if ns_free(trkseg.tag) != "trkseg":
+                      continue
+                  pts = []
+                  for pt in trkseg:
+                      if ns_free(pt.tag) == "trkpt":
+                          lat = pt.attrib.get("lat")
+                          lon = pt.attrib.get("lon")
+                          if lat and lon:
+                              pts.append((float(lon), float(lat)))
+                  if len(pts) >= 4:
+                      try:
+                          ls = LineString(pts).simplify(0.00025, preserve_topology=False)
+                          if ls.length >= 0.003:  # Filter tiny GPS parking jitter
+                              lines.append({
+                                  "type": "Feature",
+                                  "properties": {"source": source_label},
+                                  "geometry": mapping(ls)
+                              })
+                      except Exception:
+                          pass
+              return lines
+
+          lat = lat_min
+          req_count = 0
+          while lat < lat_max:
+              lon = lon_min
+              next_lat = min(lat + step, lat_max)
+              while lon < lon_max:
+                  next_lon = min(lon + step, lon_max)
+                  for page in range(0, 3):  # Cap pages per cell to keep build fast
+                      url = f"https://api.openstreetmap.org/api/0.6/trackpoints?bbox={lon:.4f},{lat:.4f},{next_lon:.4f},{next_lat:.4f}&page={page}"
+                      req_count += 1
+                      try:
+                          r = requests.get(url, headers=headers, timeout=30)
+                          if r.status_code != 200:
+                              break
+                          extracted = extract_gpx_lines(r.content, "osm_gpx")
+                          if not extracted:
+                              break
+                          features.extend(extracted)
+                          if len(r.content) < 10000:
+                              break
+                      except Exception:
+                          break
+                      time.sleep(0.4)
+                  lon = next_lon
+              lat = next_lat
+
+          # Merge optional custom authorized GPX/GeoJSON placed under custom_tracks/
+          for path in sorted(glob.glob("custom_tracks/*.gpx")):
+              with open(path, "rb") as f:
+                  features.extend(extract_gpx_lines(f.read(), "custom_gpx"))
+
+          for path in sorted(glob.glob("custom_tracks/*.geojson")):
+              try:
+                  with open(path, "r", encoding="utf-8") as f:
+                      data = json.load(f)
+                  for feat in data.get("features", []):
+                      if feat.get("geometry", {}).get("type") in ("LineString", "MultiLineString"):
+                          feat.setdefault("properties", {})["source"] = "custom_geojson"
+                          features.append(feat)
+              except Exception:
+                  pass
+
+          out_file = "${REGION}-desert-tracks.geojson"
+          with open(out_file, "w", encoding="utf-8") as f:
+              json.dump({"type": "FeatureCollection", "features": features}, f, ensure_ascii=False, separators=(",", ":"))
+
+          print(f"Requests: {req_count}, Saved {out_file}: {len(features)} track segments")
+          PYEOF
+          ls -lh "${REGION}-desert-tracks.geojson"
+
+      - name: Publish to desert-tracks-latest Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: desert-tracks-latest
+          name: "Offline Desert Tracks GeoJSON (Latest)"
+          files: "${{ github.event.inputs.region || 'duwaihi_test' }}-desert-tracks.geojson"
