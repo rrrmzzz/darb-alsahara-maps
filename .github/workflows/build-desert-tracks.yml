@@ -1,0 +1,161 @@
+name: Build Desert Tracks GeoJSON
+
+on:
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "اختر المنطقة (ابدأ بـ duwaihi_test للمقارنة)"
+        required: true
+        default: "duwaihi_test"
+        type: choice
+        options:
+          - duwaihi_test
+          - riyadh_north
+          - qassim
+          - hail
+          - eastern
+          - saudi_all
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install osmium-tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq osmium-tool
+
+      - name: Download Geofabrik GCC extract
+        run: |
+          curl -fSL --retry 3 \
+            -o gcc-states-latest.osm.pbf \
+            "https://download.geofabrik.de/asia/gcc-states-latest.osm.pbf"
+          ls -lh gcc-states-latest.osm.pbf
+
+      - name: Extract mapped desert tracks
+        env:
+          REGION: ${{ inputs.region }}
+        run: |
+          set -euo pipefail
+
+          case "$REGION" in
+            duwaihi_test)
+              BBOX="44.58,26.38,44.99,26.74"
+              ;;
+            riyadh_north)
+              BBOX="45.00,24.80,47.80,26.90"
+              ;;
+            qassim)
+              BBOX="42.50,25.20,44.80,27.00"
+              ;;
+            hail)
+              BBOX="40.00,26.50,43.00,28.50"
+              ;;
+            eastern)
+              BBOX="47.00,24.00,51.20,28.50"
+              ;;
+            saudi_all)
+              BBOX="34.40,16.20,55.70,32.20"
+              ;;
+            *)
+              echo "Unknown region: $REGION"
+              exit 1
+              ;;
+          esac
+
+          echo "Extracting bbox: $BBOX for $REGION"
+          osmium extract -b "$BBOX" gcc-states-latest.osm.pbf -o region.osm.pbf
+
+          # Extract mapped tracks, desert paths, and explicit 4WD-only ways
+          osmium tags-filter region.osm.pbf \
+            w/highway=track,path \
+            w/4wd_only=yes \
+            -o tracks_raw.osm.pbf
+
+          osmium export tracks_raw.osm.pbf \
+            --geometry-types=linestring \
+            -f geojson \
+            -o tracks_raw.geojson
+
+          OUT_FILE="${REGION}-desert-tracks.geojson"
+
+          python3 - "$OUT_FILE" << 'EOF'
+          import json
+          import math
+          import os
+          import sys
+
+          out_file = sys.argv[1]
+          keep_keys = ("name", "name:ar", "highway", "surface", "tracktype", "4wd_only", "smoothness")
+
+          def haversine_km(lon1, lat1, lon2, lat2):
+              r = 6371.0
+              p1, p2 = math.radians(lat1), math.radians(lat2)
+              dp = math.radians(lat2 - lat1)
+              dl = math.radians(lon2 - lon1)
+              a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+              return 2 * r * math.asin(math.sqrt(a))
+
+          def round_coords(coords):
+              return [[round(pt[0], 5), round(pt[1], 5)] for pt in coords]
+
+          with open("tracks_raw.geojson", "r", encoding="utf-8") as f:
+              data = json.load(f)
+
+          cleaned = []
+          total_km = 0.0
+
+          for feat in data.get("features", []):
+              geom = feat.get("geometry") or {}
+              if geom.get("type") != "LineString":
+                  continue
+              coords = geom.get("coordinates") or []
+              if len(coords) < 2:
+                  continue
+
+              props = feat.get("properties") or {}
+              clean_props = {k: props[k] for k in keep_keys if k in props and props[k] not in (None, "")}
+              clean_props["source"] = "osm_track"
+
+              rc = round_coords(coords)
+              for i in range(len(rc) - 1):
+                  total_km += haversine_km(rc[i][0], rc[i][1], rc[i + 1][0], rc[i + 1][1])
+
+              cleaned.append({
+                  "type": "Feature",
+                  "geometry": {"type": "LineString", "coordinates": rc},
+                  "properties": clean_props,
+              })
+
+          result = {"type": "FeatureCollection", "features": cleaned}
+          with open(out_file, "w", encoding="utf-8") as f:
+              json.dump(result, f, ensure_ascii=False, separators=(",", ":"))
+
+          size_bytes = os.path.getsize(out_file)
+          summary = (
+              f"### Desert Tracks Result\n"
+              f"- **Output:** `{out_file}`\n"
+              f"- **Mapped Tracks (LineStrings):** `{len(cleaned):,}`\n"
+              f"- **Total Length:** `{total_km:,.1f} km`\n"
+              f"- **File Size:** `{size_bytes / 1024:,.1f} KB` (`{size_bytes / (1024*1024):.2f} MB`)\n"
+          )
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+              sf.write(summary)
+          EOF
+
+      - name: Upload GeoJSON to release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: desert-tracks-latest
+          name: Offline Desert Tracks GeoJSON (Latest)
+          make_latest: false
+          files: ${{ inputs.region }}-desert-tracks.geojson
