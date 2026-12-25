@@ -1,0 +1,262 @@
+name: Build Desert POIs (Open Sources)
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Runs monthly on the 8th at 05:00 UTC (08:00 AM Riyadh)
+    - cron: "0 5 8 * *"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download open datasets (GeoNames + Saudi National Address)
+        run: |
+          set -euo pipefail
+          curl -fSL --retry 3 -A "DarbAlSaharaMapsBuilder/1.0" \
+            -o SA.zip \
+            "https://download.geonames.org/export/dump/SA.zip"
+          unzip -o SA.zip SA.txt
+
+          curl -fSL --retry 3 -A "DarbAlSaharaMapsBuilder/1.0" \
+            -o cities.json \
+            "https://raw.githubusercontent.com/homaily/Saudi-Arabia-Regions-Cities-and-Districts/master/json/cities.json"
+
+          ls -lh SA.txt cities.json
+
+      - name: Merge, categorize and deduplicate POIs
+        run: |
+          python3 - << 'EOF'
+          import gzip
+          import json
+          import os
+          import re
+          from collections import Counter
+
+          ARABIC_RE = re.compile(r"[\u0600-\u06FF]")
+
+          CODE_TO_CAT = {
+              # Water / Wadis / Wells
+              "WAD": "وادي / شعيب",
+              "WADB": "وادي / شعيب",
+              "WADM": "وادي / شعيب",
+              "WADS": "وادي / شعيب",
+              "STM": "مجرى سيل",
+              "STMI": "شعيب موسمي",
+              "WLL": "بئر / مورد ماء",
+              "WLLS": "آبار",
+              "WLLQ": "بئر مهجورة",
+              "SPNG": "عين ماء",
+              "OASI": "واحة",
+              "OAS": "واحة",
+              "LK": "روضة / بحيرة موسمية",
+              "LKI": "روضة / قاع",
+              "POOL": "قلتة / غدير",
+              "SBKH": "سبخة",
+              "PLN": "سهل / قاع",
+              # Terrain / Dunes / Mountains
+              "MT": "جبل",
+              "MTS": "سلسلة جبال",
+              "PK": "قمة جبل",
+              "HLL": "تل / ضلع",
+              "HLLS": "تلال / ضلوع",
+              "RDGE": "حافة / جال",
+              "CAPE": "خشم / نتوء",
+              "VAL": "وادي / بطن",
+              "DSRT": "صحراء / رمال",
+              "SAND": "نفود / كثبان",
+              "DUNE": "عرق / كثيب رملي",
+              "CLF": "جرف / ضلع",
+              "PASS": "ريع / ممر جبلي",
+              "AREA": "منطقة برية",
+              "RGN": "منطقة / إقليم",
+              "PLAT": "هضبة",
+              # Desert spots & ruins
+              "RUIN": "آثار / أطلال",
+              "CAMP": "مخيم / موقع",
+              "FRM": "مزرعة",
+              "FRMS": "مزارع",
+              "WTRH": "مورد ماء",
+              "CAVE": "دحل / كهف",
+              "GORG": "شعب / مضيق",
+          }
+
+          CLASS_FALLBACK = {
+              "H": "معلم مائي / وادي",
+              "T": "معلم تضاريسي",
+              "P": "قرية / هجرة",
+              "L": "منطقة / محمية",
+              "S": "معلم / موقع",
+          }
+
+          KEEP_CLASSES = {"H", "T", "P", "L", "S"}
+
+          def pick_arabic(name, alt_names):
+              candidates = []
+              if name and ARABIC_RE.search(name):
+                  candidates.append(name.strip())
+              if alt_names:
+                  for a in alt_names.split(","):
+                      a = a.strip()
+                      if len(a) >= 2 and ARABIC_RE.search(a):
+                          candidates.append(a)
+              if candidates:
+                  # Prefer shortest clean Arabic name that isn't a weird suffix
+                  return candidates[0]
+              return ""
+
+          def norm_key(text, lat, lon):
+              t = re.sub(r"\s+", " ", (text or "").strip().lower())
+              t = t.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ة", "ه").replace("ى", "ي")
+              return (t, round(lat, 2), round(lon, 2))
+
+          features = []
+          seen = set()
+          cat_counts = Counter()
+          gn_total = 0
+          gn_arabic = 0
+          na_total = 0
+
+          # 1) Parse GeoNames SA.txt
+          with open("SA.txt", "r", encoding="utf-8", errors="ignore") as f:
+              for line in f:
+                  parts = line.rstrip("\n").split("\t")
+                  if len(parts) < 15:
+                      continue
+                  fclass = parts[6].strip()
+                  fcode = parts[7].strip()
+                  if fclass not in KEEP_CLASSES:
+                      continue
+                  try:
+                      lat = float(parts[4])
+                      lon = float(parts[5])
+                  except ValueError:
+                      continue
+
+                  # Skip points outside KSA rough bounds
+                  if not (16.0 <= lat <= 32.5 and 34.0 <= lon <= 56.0):
+                      continue
+
+                  name_en = parts[1].strip()
+                  ar_name = pick_arabic(name_en, parts[3])
+                  display_name = ar_name if ar_name else name_en
+                  if not display_name:
+                      continue
+
+                  gn_total += 1
+                  if ar_name:
+                      gn_arabic += 1
+
+                  key = norm_key(display_name, lat, lon)
+                  if key in seen:
+                      continue
+                  seen.add(key)
+
+                  cat = CODE_TO_CAT.get(fcode, CLASS_FALLBACK.get(fclass, "معلم بري"))
+                  cat_counts[cat] += 1
+
+                  props = {
+                      "name": display_name,
+                      "cat": cat,
+                      "code": fcode,
+                      "src": "geonames",
+                  }
+                  if ar_name and name_en and name_en != ar_name:
+                      props["name_en"] = name_en
+
+                  features.append({
+                      "type": "Feature",
+                      "geometry": {"type": "Point", "coordinates": [round(lon, 5), round(lat, 5)]},
+                      "properties": props,
+                  })
+
+          # 2) Parse Saudi National Address cities.json
+          with open("cities.json", "r", encoding="utf-8") as f:
+              cities = json.load(f)
+
+          for c in cities:
+              center = c.get("center")
+              if not center or len(center) != 2:
+                  continue
+              try:
+                  # homaily JSON uses [lat, lon]
+                  lat, lon = float(center[0]), float(center[1])
+              except (ValueError, TypeError):
+                  continue
+              if not (16.0 <= lat <= 32.5 and 34.0 <= lon <= 56.0):
+                  continue
+
+              name_ar = (c.get("name_ar") or "").strip()
+              name_en = (c.get("name_en") or "").strip()
+              display_name = name_ar if name_ar else name_en
+              if not display_name:
+                  continue
+
+              key = norm_key(display_name, lat, lon)
+              if key in seen:
+                  continue
+              seen.add(key)
+
+              na_total += 1
+              cat = "قرية / هجرة"
+              cat_counts[cat] += 1
+
+              props = {
+                  "name": display_name,
+                  "cat": cat,
+                  "src": "national_address",
+              }
+              if name_en and name_en != display_name:
+                  props["name_en"] = name_en
+
+              features.append({
+                  "type": "Feature",
+                  "geometry": {"type": "Point", "coordinates": [round(lon, 5), round(lat, 5)]},
+                  "properties": props,
+              })
+
+          geojson_obj = {"type": "FeatureCollection", "features": features}
+          out_geojson = "saudi-desert-pois.geojson"
+          out_gz = "saudi-desert-pois.geojson.gz"
+
+          with open(out_geojson, "w", encoding="utf-8") as f:
+              json.dump(geojson_obj, f, ensure_ascii=False, separators=(",", ":"))
+
+          with open(out_geojson, "rb") as fi, gzip.open(out_gz, "wb", compresslevel=9) as fo:
+              fo.write(fi.read())
+
+          sz_raw = os.path.getsize(out_geojson) / (1024 * 1024)
+          sz_gz = os.path.getsize(out_gz) / (1024 * 1024)
+
+          top_cats = "\n".join([f"  - {k}: `{v:,}`" for k, v in cat_counts.most_common(12)])
+          summary = (
+              f"### Saudi Desert POIs Result (Open Sources)\n"
+              f"- **GeoNames parsed:** `{gn_total:,}` (with Arabic name: `{gn_arabic:,}`)\n"
+              f"- **National Address added (new):** `{na_total:,}`\n"
+              f"- **Total Unique POIs:** `{len(features):,}`\n"
+              f"- **GeoJSON Size:** `{sz_raw:.2f} MB`\n"
+              f"- **Compressed (.gz) Size:** `{sz_gz:.2f} MB`\n"
+              f"- **Top Categories:**\n{top_cats}\n"
+          )
+          print(summary)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+              sf.write(summary)
+          EOF
+
+      - name: Upload POIs to independent release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: desert-pois-latest
+          name: Offline Saudi Desert POIs GeoJSON (Latest)
+          make_latest: false
+          files: |
+            saudi-desert-pois.geojson
+            saudi-desert-pois.geojson.gz
