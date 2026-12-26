@@ -1,1 +1,281 @@
+name: Build Spring NDVI (Sentinel-2 L2A)
 
+on:
+  schedule:
+    - cron: "0 3 * * 5"
+  workflow_dispatch:
+    inputs:
+      region:
+        description: "Saudi spring region to build"
+        required: true
+        default: "riyadh_sammam"
+        type: choice
+        options:
+          - riyadh_sammam
+          - hail_north
+          - qassim_west
+          - tabuk_alula
+          - madinah_taif
+          - asir_south
+      days_back:
+        description: "Lookback window in days"
+        required: true
+        default: "20"
+        type: string
+      max_cloud:
+        description: "Max cloud cover percentage"
+        required: true
+        default: "25"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-ndvi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      REGION: ${{ inputs.region || 'riyadh_sammam' }}
+      DAYS_BACK: ${{ inputs.days_back || '20' }}
+      MAX_CLOUD: ${{ inputs.max_cloud || '25' }}
+      MIN_ZOOM: "7"
+      MAX_ZOOM: "11"
+
+    steps:
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install geospatial packages
+        run: |
+          pip install --quiet numpy requests rasterio pillow
+
+      - name: Build desert-tuned Sentinel-2 NDVI MBTiles
+        run: |
+          python3 - << 'EOF'
+          import os, json, math, sqlite3, datetime, io
+          from pathlib import Path
+          import numpy as np
+          import requests
+          import rasterio
+          from rasterio.warp import reproject, Resampling
+          from rasterio.transform import from_bounds
+          from PIL import Image
+
+          STAC_URL = "https://earth-search.aws.element84.com/v1/search"
+          COLLECTION = "sentinel-2-l2a"
+          REGION = os.environ.get("REGION", "riyadh_sammam")
+          DAYS_BACK = int(os.environ.get("DAYS_BACK", "20"))
+          MAX_CLOUD = float(os.environ.get("MAX_CLOUD", "25"))
+          MIN_ZOOM = int(os.environ.get("MIN_ZOOM", "7"))
+          MAX_ZOOM = int(os.environ.get("MAX_ZOOM", "11"))
+
+          BBOXES = {
+              "riyadh_sammam": [44.2, 24.4, 48.2, 27.6],
+              "hail_north":    [40.0, 26.8, 45.0, 30.2],
+              "qassim_west":   [41.5, 24.8, 44.6, 27.2],
+              "tabuk_alula":   [35.2, 26.2, 39.5, 29.5],
+              "madinah_taif":  [38.5, 21.0, 42.5, 25.0],
+              "asir_south":    [41.5, 17.5, 44.5, 21.0],
+          }
+          bbox = BBOXES.get(REGION, BBOXES["riyadh_sammam"])
+
+          end_dt = datetime.datetime.now(datetime.timezone.utc)
+          start_dt = end_dt - datetime.timedelta(days=DAYS_BACK)
+          dt_range = f"{start_dt.strftime('%Y-%m-%dT00:00:00Z')}/{end_dt.strftime('%Y-%m-%dT23:59:59Z')}"
+
+          print(f"Searching {COLLECTION} | region={REGION} | bbox={bbox} | range={dt_range} | cloud<{MAX_CLOUD}%")
+          resp = requests.post(STAC_URL, json={
+              "collections": [COLLECTION],
+              "bbox": bbox,
+              "datetime": dt_range,
+              "limit": 40,
+              "query": {"eo:cloud_cover": {"lt": MAX_CLOUD}},
+              "sortby": [{"field": "properties.datetime", "direction": "desc"}],
+          }, timeout=60)
+          resp.raise_for_status()
+          items = resp.json().get("features", [])
+          print(f"Found {len(items)} scenes")
+
+          seen_tiles = set()
+          selected = []
+          for it in items:
+              props = it.get("properties", {})
+              tile_id = props.get("s2:mgrs_tile") or props.get("grid:code") or it.get("id")
+              if tile_id in seen_tiles:
+                  continue
+              if "red" not in it.get("assets", {}) or "nir" not in it.get("assets", {}):
+                  continue
+              seen_tiles.add(tile_id)
+              selected.append(it)
+              if len(selected) >= 16:
+                  break
+
+          if not selected:
+              raise SystemExit("No low-cloud Sentinel-2 scenes found in the selected window.")
+
+          dates = sorted({it["properties"]["datetime"][:10] for it in selected})
+          print(f"Selected {len(selected)} unique scenes | dates={dates[0]}..{dates[-1]}")
+
+          def lonlat_to_tile(lon, lat, z):
+              n = 2 ** z
+              xt = int((lon + 180.0) / 360.0 * n)
+              lat_rad = math.radians(lat)
+              yt = int((1.0 - math.asinh(math.tan(lat_rad)) / math.pi) / 2.0 * n)
+              return xt, yt
+
+          def tile_bounds_3857(x, y, z):
+              n = 2 ** z
+              R = 6378137.0
+              def lon_to_mx(lon): return lon * math.pi * R / 180.0
+              def lat_to_my(lat): return math.log(math.tan((90.0 + lat) * math.pi / 360.0)) * R
+              lon_w = x / n * 360.0 - 180.0
+              lon_e = (x + 1) / n * 360.0 - 180.0
+              lat_n = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * y / n))))
+              lat_s = math.degrees(math.atan(math.sinh(math.pi * (1 - 2 * (y + 1) / n))))
+              return (lon_to_mx(lon_w), lat_to_my(lat_s), lon_to_mx(lon_e), lat_to_my(lat_n))
+
+          def colorize_ndvi(ndvi):
+              h, w = ndvi.shape
+              rgba = np.zeros((h, w, 4), dtype=np.uint8)
+              m1 = (ndvi >= 0.14) & (ndvi < 0.22)
+              m2 = (ndvi >= 0.22) & (ndvi < 0.36)
+              m3 = (ndvi >= 0.36)
+              rgba[m1] = [190, 224, 92, 165]
+              rgba[m2] = [84, 196, 72, 200]
+              rgba[m3] = [18, 130, 56, 220]
+              return rgba
+
+          out_dir = Path("out")
+          out_dir.mkdir(exist_ok=True)
+          mbtiles_path = out_dir / f"spring-{REGION}.mbtiles"
+          if mbtiles_path.exists():
+              mbtiles_path.unlink()
+
+          conn = sqlite3.connect(str(mbtiles_path))
+          cur = conn.cursor()
+          cur.execute("CREATE TABLE metadata (name TEXT, value TEXT)")
+          cur.execute("CREATE TABLE tiles (zoom_level INTEGER, tile_column INTEGER, tile_row INTEGER, tile_data BLOB)")
+          cur.execute("CREATE UNIQUE INDEX tile_index ON tiles (zoom_level, tile_column, tile_row)")
+
+          x0, y1 = lonlat_to_tile(bbox[0], bbox[1], MAX_ZOOM)
+          x1, y0 = lonlat_to_tile(bbox[2], bbox[3], MAX_ZOOM)
+          xmin, ymin, _, _ = tile_bounds_3857(x0, y1, MAX_ZOOM)
+          _, _, xmax, ymax = tile_bounds_3857(x1, y0, MAX_ZOOM)
+
+          tiles_x = x1 - x0 + 1
+          tiles_y = y1 - y0 + 1
+          mosaic_w = tiles_x * 256
+          mosaic_h = tiles_y * 256
+          mosaic_transform = from_bounds(xmin, ymin, xmax, ymax, mosaic_w, mosaic_h)
+          ndvi_mosaic = np.full((mosaic_h, mosaic_w), -9.0, dtype=np.float32)
+
+          env = rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", AWS_NO_SIGN_REQUEST="YES")
+          with env:
+              for idx, it in enumerate(selected, 1):
+                  assets = it["assets"]
+                  red_href = assets["red"]["href"]
+                  nir_href = assets["nir"]["href"]
+                  scl_href = assets.get("scl", {}).get("href")
+                  print(f"  [{idx}/{len(selected)}] {it['id']} ({it['properties']['datetime'][:10]})")
+                  try:
+                      with rasterio.open(red_href) as src_r, rasterio.open(nir_href) as src_n:
+                          r_arr = np.zeros((mosaic_h, mosaic_w), dtype=np.float32)
+                          n_arr = np.zeros((mosaic_h, mosaic_w), dtype=np.float32)
+                          reproject(
+                              source=rasterio.band(src_r, 1), destination=r_arr,
+                              src_transform=src_r.transform, src_crs=src_r.crs,
+                              dst_transform=mosaic_transform, dst_crs="EPSG:3857",
+                              resampling=Resampling.bilinear,
+                          )
+                          reproject(
+                              source=rasterio.band(src_n, 1), destination=n_arr,
+                              src_transform=src_n.transform, src_crs=src_n.crs,
+                              dst_transform=mosaic_transform, dst_crs="EPSG:3857",
+                              resampling=Resampling.bilinear,
+                          )
+                          valid = (r_arr > 0) & (n_arr > 0)
+                          if scl_href:
+                              with rasterio.open(scl_href) as src_s:
+                                  s_arr = np.zeros((mosaic_h, mosaic_w), dtype=np.uint8)
+                                  reproject(
+                                      source=rasterio.band(src_s, 1), destination=s_arr,
+                                      src_transform=src_s.transform, src_crs=src_s.crs,
+                                      dst_transform=mosaic_transform, dst_crs="EPSG:3857",
+                                      resampling=Resampling.nearest,
+                                  )
+                                  valid &= np.isin(s_arr, [2, 4, 5, 6, 7, 11])
+                          ndvi = np.full((mosaic_h, mosaic_w), -9.0, dtype=np.float32)
+                          denom = n_arr + r_arr
+                          good = valid & (denom > 0)
+                          ndvi[good] = (n_arr[good] - r_arr[good]) / denom[good]
+                          update = (ndvi > -1.0) & (ndvi_mosaic < -1.0)
+                          ndvi_mosaic[update] = ndvi[update]
+                  except Exception as e:
+                      print(f"    Skipping scene: {e}")
+
+          img_full = Image.fromarray(colorize_ndvi(ndvi_mosaic), mode="RGBA")
+          tile_count = 0
+          for z in range(MAX_ZOOM, MIN_ZOOM - 1, -1):
+              scale = 2 ** (MAX_ZOOM - z)
+              zx0, zy1 = lonlat_to_tile(bbox[0], bbox[1], z)
+              zx1, zy0 = lonlat_to_tile(bbox[2], bbox[3], z)
+              z_img = img_full if scale == 1 else img_full.resize(
+                  (max(1, mosaic_w // scale), max(1, mosaic_h // scale)), Image.BILINEAR
+              )
+              zw, zh = z_img.size
+              for tx in range(zx0, zx1 + 1):
+                  for ty in range(zy0, zy1 + 1):
+                      px0 = int((tx - zx0) * 256)
+                      py0 = int((ty - zy0) * 256)
+                      if px0 >= zw or py0 >= zh:
+                          continue
+                      crop = z_img.crop((px0, py0, min(zw, px0 + 256), min(zh, py0 + 256)))
+                      tile_img = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+                      tile_img.paste(crop, (0, 0))
+                      if np.asarray(tile_img)[:, :, 3].max() == 0:
+                          continue
+                      buf = io.BytesIO()
+                      tile_img.save(buf, format="PNG", optimize=True)
+                      tms_y = (2 ** z - 1) - ty
+                      cur.execute("INSERT OR REPLACE INTO tiles VALUES (?, ?, ?, ?)", (z, tx, tms_y, buf.getvalue()))
+                      tile_count += 1
+
+          cur.executemany("INSERT INTO metadata VALUES (?, ?)", [
+              ("name", f"Darb Al-Sahara Spring NDVI ({REGION})"),
+              ("format", "png"),
+              ("type", "overlay"),
+              ("minzoom", str(MIN_ZOOM)),
+              ("maxzoom", str(MAX_ZOOM)),
+              ("bounds", ",".join(map(str, bbox))),
+              ("version", dates[-1]),
+              ("description", f"Sentinel-2 L2A desert-tuned NDVI ({dates[0]} to {dates[-1]})"),
+          ])
+          conn.commit()
+          conn.close()
+
+          meta_json = {
+              "region": REGION,
+              "source": "Sentinel-2 L2A (Element 84 Earth Search STAC)",
+              "latest_date": dates[-1],
+              "date_range": f"{dates[0]}..{dates[-1]}",
+              "scenes_used": len(selected),
+              "tiles_saved": tile_count,
+              "file": mbtiles_path.name,
+              "size_mb": round(mbtiles_path.stat().st_size / (1024 * 1024), 2),
+          }
+          (out_dir / f"spring-{REGION}-meta.json").write_text(json.dumps(meta_json, ensure_ascii=False, indent=2), encoding="utf-8")
+          print("DONE:", json.dumps(meta_json, ensure_ascii=False))
+          EOF
+
+      - name: Publish to GitHub Release (spring-latest)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: spring-latest
+          name: "Saudi Desert Spring NDVI (Sentinel-2 L2A)"
+          body: "Weekly updated desert-tuned Sentinel-2 L2A NDVI MBTiles overlay for Darb Al-Sahara."
+          files: |
+            out/spring-*.mbtiles
+            out/spring-*-meta.json
