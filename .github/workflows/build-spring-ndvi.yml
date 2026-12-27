@@ -2,21 +2,24 @@ name: Build Spring NDVI (Sentinel-2 L2A)
 
 on:
   schedule:
-    - cron: "0 3 * * 5"
+    - cron: "0 3 * * 4"
   workflow_dispatch:
     inputs:
-      region:
-        description: "Saudi spring region to build"
+      target:
+        description: "Build all Saudi + GCC regions or one region"
         required: true
-        default: "riyadh_sammam"
+        default: "all_saudi_and_gcc"
         type: choice
         options:
+          - all_saudi_and_gcc
           - riyadh_sammam
-          - hail_north
           - qassim_west
+          - hail_north
           - tabuk_alula
           - madinah_taif
           - asir_south
+          - eastern_rubkhali
+          - gulf_states
       days_back:
         description: "Lookback window in days"
         required: true
@@ -27,20 +30,47 @@ on:
         required: true
         default: "25"
         type: string
+      max_zoom:
+        description: "Max zoom level (11 recommended, 12 for single focus region)"
+        required: true
+        default: "11"
+        type: choice
+        options:
+          - "11"
+          - "12"
 
 permissions:
   contents: write
 
 jobs:
-  build-ndvi:
+  plan:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    outputs:
+      regions: ${{ steps.set-regions.outputs.regions }}
+    steps:
+      - id: set-regions
+        run: |
+          TARGET="${{ inputs.target || 'all_saudi_and_gcc' }}"
+          if [ "$TARGET" = "all_saudi_and_gcc" ]; then
+            echo 'regions=["riyadh_sammam","qassim_west","hail_north","tabuk_alula","madinah_taif","asir_south","eastern_rubkhali","gulf_states"]' >> $GITHUB_OUTPUT
+          else
+            echo "regions=[\"$TARGET\"]" >> $GITHUB_OUTPUT
+          fi
+
+  build-region:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        region: ${{ fromJson(needs.plan.outputs.regions) }}
     env:
-      REGION: ${{ inputs.region || 'riyadh_sammam' }}
+      REGION: ${{ matrix.region }}
       DAYS_BACK: ${{ inputs.days_back || '20' }}
       MAX_CLOUD: ${{ inputs.max_cloud || '25' }}
-      MIN_ZOOM: "7"
-      MAX_ZOOM: "11"
+      MIN_ZOOM: "6"
+      MAX_ZOOM: ${{ inputs.max_zoom || '11' }}
 
     steps:
       - name: Set up Python
@@ -49,8 +79,7 @@ jobs:
           python-version: "3.11"
 
       - name: Install geospatial packages
-        run: |
-          pip install --quiet numpy requests rasterio pillow
+        run: pip install --quiet numpy requests rasterio pillow
 
       - name: Build desert-tuned Sentinel-2 NDVI MBTiles
         run: |
@@ -69,29 +98,35 @@ jobs:
           REGION = os.environ.get("REGION", "riyadh_sammam")
           DAYS_BACK = int(os.environ.get("DAYS_BACK", "20"))
           MAX_CLOUD = float(os.environ.get("MAX_CLOUD", "25"))
-          MIN_ZOOM = int(os.environ.get("MIN_ZOOM", "7"))
+          MIN_ZOOM = int(os.environ.get("MIN_ZOOM", "6"))
           MAX_ZOOM = int(os.environ.get("MAX_ZOOM", "11"))
 
-          BBOXES = {
-              "riyadh_sammam": [44.2, 24.4, 48.2, 27.6],
-              "hail_north":    [40.0, 26.8, 45.0, 30.2],
-              "qassim_west":   [41.5, 24.8, 44.6, 27.2],
-              "tabuk_alula":   [35.2, 26.2, 39.5, 29.5],
-              "madinah_taif":  [38.5, 21.0, 42.5, 25.0],
-              "asir_south":    [41.5, 17.5, 44.5, 21.0],
+          REGIONS = {
+              "riyadh_sammam":    {"name_ar": "الرياض والصمان والدهناء",              "bbox": [44.2, 24.4, 48.4, 27.6]},
+              "qassim_west":      {"name_ar": "القصيم وغرب نجد",                      "bbox": [41.5, 24.6, 44.6, 27.2]},
+              "hail_north":       {"name_ar": "حائل والنفود والحدود الشمالية",         "bbox": [39.5, 26.8, 45.2, 31.2]},
+              "tabuk_alula":      {"name_ar": "تبوك والعلا والجوف",                   "bbox": [34.8, 26.2, 39.8, 31.5]},
+              "madinah_taif":     {"name_ar": "المدينة المنورة ومكة والطائف",          "bbox": [38.2, 20.8, 42.6, 25.4]},
+              "asir_south":       {"name_ar": "عسير والباحة وجازان",                  "bbox": [41.2, 16.4, 45.2, 21.0]},
+              "eastern_rubkhali": {"name_ar": "الشرقية والربع الخالي",                "bbox": [45.0, 17.5, 55.6, 24.6]},
+              "gulf_states":      {"name_ar": "الكويت والبحرين وقطر والإمارات وعُمان", "bbox": [46.5, 21.8, 59.9, 30.2]},
           }
-          bbox = BBOXES.get(REGION, BBOXES["riyadh_sammam"])
+          info = REGIONS[REGION]
+          bbox = info["bbox"]
+
+          if REGION in ("eastern_rubkhali", "gulf_states", "hail_north", "tabuk_alula") and MAX_ZOOM > 10:
+              MAX_ZOOM = 10
 
           end_dt = datetime.datetime.now(datetime.timezone.utc)
           start_dt = end_dt - datetime.timedelta(days=DAYS_BACK)
           dt_range = f"{start_dt.strftime('%Y-%m-%dT00:00:00Z')}/{end_dt.strftime('%Y-%m-%dT23:59:59Z')}"
 
-          print(f"Searching {COLLECTION} | region={REGION} | bbox={bbox} | range={dt_range} | cloud<{MAX_CLOUD}%")
+          print(f"Searching {COLLECTION} | region={REGION} | bbox={bbox} | z={MIN_ZOOM}..{MAX_ZOOM} | range={dt_range} | cloud<{MAX_CLOUD}%")
           resp = requests.post(STAC_URL, json={
               "collections": [COLLECTION],
               "bbox": bbox,
               "datetime": dt_range,
-              "limit": 40,
+              "limit": 80,
               "query": {"eo:cloud_cover": {"lt": MAX_CLOUD}},
               "sortby": [{"field": "properties.datetime", "direction": "desc"}],
           }, timeout=60)
@@ -101,6 +136,7 @@ jobs:
 
           seen_tiles = set()
           selected = []
+          max_scenes = 28 if REGION in ("eastern_rubkhali", "gulf_states") else 20
           for it in items:
               props = it.get("properties", {})
               tile_id = props.get("s2:mgrs_tile") or props.get("grid:code") or it.get("id")
@@ -110,11 +146,14 @@ jobs:
                   continue
               seen_tiles.add(tile_id)
               selected.append(it)
-              if len(selected) >= 16:
+              if len(selected) >= max_scenes:
                   break
 
+          out_dir = Path("out")
+          out_dir.mkdir(exist_ok=True)
           if not selected:
-              raise SystemExit("No low-cloud Sentinel-2 scenes found in the selected window.")
+              print(f"WARNING: No low-cloud scenes found for {REGION}; skipping cleanly.")
+              raise SystemExit(0)
 
           dates = sorted({it["properties"]["datetime"][:10] for it in selected})
           print(f"Selected {len(selected)} unique scenes | dates={dates[0]}..{dates[-1]}")
@@ -148,8 +187,6 @@ jobs:
               rgba[m3] = [18, 130, 56, 220]
               return rgba
 
-          out_dir = Path("out")
-          out_dir.mkdir(exist_ok=True)
           mbtiles_path = out_dir / f"spring-{REGION}.mbtiles"
           if mbtiles_path.exists():
               mbtiles_path.unlink()
@@ -172,16 +209,15 @@ jobs:
           mosaic_transform = from_bounds(xmin, ymin, xmax, ymax, mosaic_w, mosaic_h)
           ndvi_mosaic = np.full((mosaic_h, mosaic_w), -9.0, dtype=np.float32)
 
+          print(f"Grid: {mosaic_w}x{mosaic_h} px ({tiles_x}x{tiles_y} tiles at z{MAX_ZOOM})")
+
           env = rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", AWS_NO_SIGN_REQUEST="YES")
           with env:
               for idx, it in enumerate(selected, 1):
                   assets = it["assets"]
-                  red_href = assets["red"]["href"]
-                  nir_href = assets["nir"]["href"]
-                  scl_href = assets.get("scl", {}).get("href")
                   print(f"  [{idx}/{len(selected)}] {it['id']} ({it['properties']['datetime'][:10]})")
                   try:
-                      with rasterio.open(red_href) as src_r, rasterio.open(nir_href) as src_n:
+                      with rasterio.open(assets["red"]["href"]) as src_r, rasterio.open(assets["nir"]["href"]) as src_n:
                           r_arr = np.zeros((mosaic_h, mosaic_w), dtype=np.float32)
                           n_arr = np.zeros((mosaic_h, mosaic_w), dtype=np.float32)
                           reproject(
@@ -197,6 +233,7 @@ jobs:
                               resampling=Resampling.bilinear,
                           )
                           valid = (r_arr > 0) & (n_arr > 0)
+                          scl_href = assets.get("scl", {}).get("href")
                           if scl_href:
                               with rasterio.open(scl_href) as src_s:
                                   s_arr = np.zeros((mosaic_h, mosaic_w), dtype=np.uint8)
@@ -258,7 +295,11 @@ jobs:
 
           meta_json = {
               "region": REGION,
+              "name_ar": info["name_ar"],
               "source": "Sentinel-2 L2A (Element 84 Earth Search STAC)",
+              "bbox": bbox,
+              "min_zoom": MIN_ZOOM,
+              "max_zoom": MAX_ZOOM,
               "latest_date": dates[-1],
               "date_range": f"{dates[0]}..{dates[-1]}",
               "scenes_used": len(selected),
@@ -270,12 +311,52 @@ jobs:
           print("DONE:", json.dumps(meta_json, ensure_ascii=False))
           EOF
 
-      - name: Publish to GitHub Release (spring-latest)
+      - name: Upload region artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: spring-${{ matrix.region }}
+          path: out/
+          if-no-files-found: ignore
+
+  publish:
+    needs: build-region
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all region artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+          merge-multiple: true
+
+      - name: Build spring-index.json manifest
+        run: |
+          python3 - << 'EOF'
+          import json, datetime
+          from pathlib import Path
+
+          assets_dir = Path("release_assets")
+          regions = []
+          for meta_file in sorted(assets_dir.glob("spring-*-meta.json")):
+              regions.append(json.loads(meta_file.read_text(encoding="utf-8")))
+
+          index = {
+              "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_tag": "spring-latest",
+              "count": len(regions),
+              "regions": regions,
+          }
+          (assets_dir / "spring-index.json").write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+          print(f"Indexed {len(regions)} regions")
+          EOF
+
+      - name: Publish all assets to GitHub Release (spring-latest)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: spring-latest
-          name: "Saudi Desert Spring NDVI (Sentinel-2 L2A)"
-          body: "Weekly updated desert-tuned Sentinel-2 L2A NDVI MBTiles overlay for Darb Al-Sahara."
+          name: "Saudi & GCC Desert Spring NDVI (Sentinel-2 L2A)"
+          body: "Weekly updated (Thursdays) desert-tuned Sentinel-2 L2A NDVI MBTiles overlays covering Saudi Arabia & Gulf states for Darb Al-Sahara."
           files: |
-            out/spring-*.mbtiles
-            out/spring-*-meta.json
+            release_assets/spring-*.mbtiles
+            release_assets/spring-*-meta.json
+            release_assets/spring-index.json
