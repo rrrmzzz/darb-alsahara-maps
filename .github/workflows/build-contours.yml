@@ -6,9 +6,10 @@ on:
       region:
         description: "اختر المنطقة/الدولة لتوليد خطوط الكنتور (30م)"
         required: true
-        default: "saudi_central"
+        default: "saudi_all"
         type: choice
         options:
+          - saudi_all
           - saudi_central
           - saudi_north
           - saudi_west_south
@@ -52,7 +53,7 @@ permissions:
 jobs:
   build-contours:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - name: Set up Java 17 & Python
         uses: actions/setup-java@v5
@@ -93,6 +94,7 @@ jobs:
           from concurrent.futures import ThreadPoolExecutor
 
           BBOXES = {
+              "saudi_all": (34, 16, 56, 32),
               "saudi_central": (41, 20, 48, 28),
               "saudi_north": (34, 26, 44, 32),
               "saudi_west_south": (36, 16, 46, 26),
