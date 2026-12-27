@@ -26,6 +26,7 @@ jobs:
       - name: Publish to GitHub Release (world-latest)
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           TAG="world-latest"
@@ -46,11 +47,12 @@ jobs:
 
           NOTES="Simplified World Base Map (OpenAndroMaps ZL 1-8 min, ~${SIZE_MB} MB). Updated: ${UPDATED_AT}. Source: openandromaps.org (CC BY-NC-ND 4.0, personal/non-commercial use, unchanged file)."
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$FILE" world-index.json --clobber
-            gh release edit "$TAG" --notes "$NOTES"
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$FILE" world-index.json --clobber --repo "$GH_REPO"
+            gh release edit "$TAG" --notes "$NOTES" --repo "$GH_REPO"
           else
             gh release create "$TAG" "$FILE" world-index.json \
+              --repo "$GH_REPO" \
               --title "World Base Map (Latest)" \
               --notes "$NOTES"
           fi
