@@ -60,7 +60,7 @@ jobs:
   build-region:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -79,14 +79,15 @@ jobs:
           python-version: "3.11"
 
       - name: Install geospatial packages
-        run: pip install --quiet numpy requests rasterio pillow
+        run: pip install --quiet numpy scipy requests rasterio pillow
 
-      - name: Build desert-tuned Sentinel-2 NDVI MBTiles
+      - name: Build desert-tuned Sentinel-2 NDVI MBTiles & hotspots
         run: |
           python3 - << 'EOF'
           import os, json, math, sqlite3, datetime, io
           from pathlib import Path
           import numpy as np
+          from scipy import ndimage
           import requests
           import rasterio
           from rasterio.warp import reproject, Resampling
@@ -114,8 +115,10 @@ jobs:
           info = REGIONS[REGION]
           bbox = info["bbox"]
 
-          if REGION in ("eastern_rubkhali", "gulf_states", "hail_north", "tabuk_alula") and MAX_ZOOM > 10:
+          if REGION in ("eastern_rubkhali", "gulf_states") and MAX_ZOOM > 10:
               MAX_ZOOM = 10
+          elif REGION in ("hail_north", "tabuk_alula") and MAX_ZOOM > 11:
+              MAX_ZOOM = 11
 
           end_dt = datetime.datetime.now(datetime.timezone.utc)
           start_dt = end_dt - datetime.timedelta(days=DAYS_BACK)
@@ -126,7 +129,7 @@ jobs:
               "collections": [COLLECTION],
               "bbox": bbox,
               "datetime": dt_range,
-              "limit": 80,
+              "limit": 100,
               "query": {"eo:cloud_cover": {"lt": MAX_CLOUD}},
               "sortby": [{"field": "properties.datetime", "direction": "desc"}],
           }, timeout=60)
@@ -134,17 +137,17 @@ jobs:
           items = resp.json().get("features", [])
           print(f"Found {len(items)} scenes")
 
-          seen_tiles = set()
+          tile_counts = {}
           selected = []
-          max_scenes = 28 if REGION in ("eastern_rubkhali", "gulf_states") else 20
+          max_scenes = 34 if REGION in ("eastern_rubkhali", "gulf_states") else 28
           for it in items:
               props = it.get("properties", {})
               tile_id = props.get("s2:mgrs_tile") or props.get("grid:code") or it.get("id")
-              if tile_id in seen_tiles:
+              if tile_counts.get(tile_id, 0) >= 2:
                   continue
               if "red" not in it.get("assets", {}) or "nir" not in it.get("assets", {}):
                   continue
-              seen_tiles.add(tile_id)
+              tile_counts[tile_id] = tile_counts.get(tile_id, 0) + 1
               selected.append(it)
               if len(selected) >= max_scenes:
                   break
@@ -156,7 +159,7 @@ jobs:
               raise SystemExit(0)
 
           dates = sorted({it["properties"]["datetime"][:10] for it in selected})
-          print(f"Selected {len(selected)} unique scenes | dates={dates[0]}..{dates[-1]}")
+          print(f"Selected {len(selected)} scenes | dates={dates[0]}..{dates[-1]}")
 
           def lonlat_to_tile(lon, lat, z):
               n = 2 ** z
@@ -179,13 +182,67 @@ jobs:
           def colorize_ndvi(ndvi):
               h, w = ndvi.shape
               rgba = np.zeros((h, w, 4), dtype=np.uint8)
-              m1 = (ndvi >= 0.14) & (ndvi < 0.22)
-              m2 = (ndvi >= 0.22) & (ndvi < 0.36)
-              m3 = (ndvi >= 0.36)
-              rgba[m1] = [190, 224, 92, 165]
-              rgba[m2] = [84, 196, 72, 200]
-              rgba[m3] = [18, 130, 56, 220]
+              m1 = (ndvi >= 0.13) & (ndvi < 0.19)
+              m2 = (ndvi >= 0.19) & (ndvi < 0.27)
+              m3 = (ndvi >= 0.27) & (ndvi < 0.38)
+              m4 = (ndvi >= 0.38)
+              rgba[m1] = [212, 232, 108, 150]
+              rgba[m2] = [148, 214, 82, 185]
+              rgba[m3] = [68, 186, 70, 210]
+              rgba[m4] = [18, 128, 56, 225]
               return rgba
+
+          def extract_hotspots(ndvi, xmin, ymin, xmax, ymax, region_key, region_name_ar, latest_date):
+              h, w = ndvi.shape
+              mid_lat = (bbox[1] + bbox[3]) / 2.0
+              res_x_m = (xmax - xmin) / max(1, w) * math.cos(math.radians(mid_lat))
+              res_y_m = (ymax - ymin) / max(1, h) * math.cos(math.radians(mid_lat))
+              px_area_km2 = (res_x_m * res_y_m) / 1_000_000.0
+              ds = 4
+              sh, sw = h // ds, w // ds
+              if sh < 4 or sw < 4:
+                  return []
+              sub = ndvi[:sh * ds, :sw * ds].reshape(sh, ds, sw, ds).max(axis=(1, 3))
+              binary = sub >= 0.17
+              labeled, num_features = ndimage.label(binary)
+              if num_features == 0:
+                  return []
+              sizes = ndimage.sum(binary, labeled, range(1, num_features + 1))
+              centroids = ndimage.center_of_mass(binary, labeled, range(1, num_features + 1))
+              R = 6378137.0
+              candidates = []
+              for idx_lbl in range(num_features):
+                  cnt = float(sizes[idx_lbl])
+                  if cnt < 4:
+                      continue
+                  area_km2 = round(cnt * px_area_km2 * (ds * ds), 2)
+                  if area_km2 < 0.08:
+                      continue
+                  cy, cx = centroids[idx_lbl]
+                  mx = xmin + ((cx + 0.5) / sw) * (xmax - xmin)
+                  my = ymax - ((cy + 0.5) / sh) * (ymax - ymin)
+                  lon = round(math.degrees(mx / R), 5)
+                  lat = round(math.degrees(2.0 * math.atan(math.exp(my / R)) - math.pi / 2.0), 5)
+                  vals = sub[labeled == (idx_lbl + 1)]
+                  mean_v = float(vals.mean())
+                  max_v = float(vals.max())
+                  tier = "اخضرار كثيف" if mean_v >= 0.36 else ("ربيع جيد" if mean_v >= 0.24 else "بوادر ربيع")
+                  score = mean_v * math.sqrt(min(area_km2, 25.0))
+                  candidates.append((score, {
+                      "type": "Feature",
+                      "properties": {
+                          "region": region_key,
+                          "region_ar": region_name_ar,
+                          "latest_date": latest_date,
+                          "mean_ndvi": round(mean_v, 3),
+                          "max_ndvi": round(max_v, 3),
+                          "area_km2": area_km2,
+                          "tier_ar": tier,
+                      },
+                      "geometry": {"type": "Point", "coordinates": [lon, lat]},
+                  }))
+              candidates.sort(key=lambda t: t[0], reverse=True)
+              return [c[1] for c in candidates[:120]]
 
           mbtiles_path = out_dir / f"spring-{REGION}.mbtiles"
           if mbtiles_path.exists():
@@ -248,10 +305,17 @@ jobs:
                           denom = n_arr + r_arr
                           good = valid & (denom > 0)
                           ndvi[good] = (n_arr[good] - r_arr[good]) / denom[good]
-                          update = (ndvi > -1.0) & (ndvi_mosaic < -1.0)
-                          ndvi_mosaic[update] = ndvi[update]
+                          better = good & (ndvi > ndvi_mosaic)
+                          ndvi_mosaic[better] = ndvi[better]
                   except Exception as e:
                       print(f"    Skipping scene: {e}")
+
+          hotspots = extract_hotspots(ndvi_mosaic, xmin, ymin, xmax, ymax, REGION, info["name_ar"], dates[-1])
+          (out_dir / f"spring-{REGION}-hotspots.geojson").write_text(
+              json.dumps({"type": "FeatureCollection", "features": hotspots}, ensure_ascii=False),
+              encoding="utf-8",
+          )
+          print(f"Extracted {len(hotspots)} green hotspots for {REGION}")
 
           img_full = Image.fromarray(colorize_ndvi(ndvi_mosaic), mode="RGBA")
           tile_count = 0
@@ -288,7 +352,7 @@ jobs:
               ("maxzoom", str(MAX_ZOOM)),
               ("bounds", ",".join(map(str, bbox))),
               ("version", dates[-1]),
-              ("description", f"Sentinel-2 L2A desert-tuned NDVI ({dates[0]} to {dates[-1]})"),
+              ("description", f"Sentinel-2 L2A 4-tier greenest-pixel NDVI ({dates[0]} to {dates[-1]})"),
           ])
           conn.commit()
           conn.close()
@@ -304,6 +368,7 @@ jobs:
               "date_range": f"{dates[0]}..{dates[-1]}",
               "scenes_used": len(selected),
               "tiles_saved": tile_count,
+              "hotspots_count": len(hotspots),
               "file": mbtiles_path.name,
               "size_mb": round(mbtiles_path.stat().st_size / (1024 * 1024), 2),
           }
@@ -329,7 +394,7 @@ jobs:
           path: release_assets
           merge-multiple: true
 
-      - name: Build spring-index.json manifest
+      - name: Build spring-index.json and merged spring-hotspots.geojson
         run: |
           python3 - << 'EOF'
           import json, datetime
@@ -340,14 +405,26 @@ jobs:
           for meta_file in sorted(assets_dir.glob("spring-*-meta.json")):
               regions.append(json.loads(meta_file.read_text(encoding="utf-8")))
 
+          all_features = []
+          for hs_file in sorted(assets_dir.glob("spring-*-hotspots.geojson")):
+              data = json.loads(hs_file.read_text(encoding="utf-8"))
+              all_features.extend(data.get("features", []))
+
+          (assets_dir / "spring-hotspots.geojson").write_text(
+              json.dumps({"type": "FeatureCollection", "features": all_features}, ensure_ascii=False),
+              encoding="utf-8",
+          )
+
           index = {
               "updated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "release_tag": "spring-latest",
+              "hotspots_file": "spring-hotspots.geojson",
+              "hotspots_count": len(all_features),
               "count": len(regions),
               "regions": regions,
           }
           (assets_dir / "spring-index.json").write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
-          print(f"Indexed {len(regions)} regions")
+          print(f"Indexed {len(regions)} regions and {len(all_features)} green hotspots")
           EOF
 
       - name: Publish all assets to GitHub Release (spring-latest)
@@ -355,8 +432,9 @@ jobs:
         with:
           tag_name: spring-latest
           name: "Saudi & GCC Desert Spring NDVI (Sentinel-2 L2A)"
-          body: "Weekly updated (Thursdays) desert-tuned Sentinel-2 L2A NDVI MBTiles overlays covering Saudi Arabia & Gulf states for Darb Al-Sahara."
+          body: "Weekly updated (Thursdays) 4-tier greenest-pixel Sentinel-2 L2A NDVI MBTiles & hotspots GeoJSON covering Saudi Arabia & Gulf states for Darb Al-Sahara."
           files: |
             release_assets/spring-*.mbtiles
             release_assets/spring-*-meta.json
+            release_assets/spring-hotspots.geojson
             release_assets/spring-index.json
