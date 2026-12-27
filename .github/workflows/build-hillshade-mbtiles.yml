@@ -105,14 +105,16 @@ jobs:
 
           echo "Building $OUT | max_zoom=$MAX_ZOOM | res=${TR}m/px | webp_quality=$QUALITY"
           gdalbuildvrt work/dem.vrt tiles/*.hgt
-          gdaldem hillshade work/dem.vrt work/hs_raw.tif -z 2.8 -az 315 -alt 42 -compute_edges
+          gdaldem hillshade work/dem.vrt work/hs_raw.tif -z 2.8 -az 315 -alt 42 -compute_edges -co BIGTIFF=YES -co TILED=YES -co COMPRESS=DEFLATE
 
-          # Wider transparent neutral band (166..194) cuts flat-desert noise and saves space
           printf "0 56 42 26 140\n115 70 53 33 82\n166 0 0 0 0\n194 0 0 0 0\n228 255 250 232 78\n255 255 252 240 132\n" > work/ramp.txt
 
-          gdaldem color-relief work/hs_raw.tif work/ramp.txt work/hs_rgba.tif -alpha -co COMPRESS=DEFLATE
-          gdalwarp -multi -wo NUM_THREADS=ALL_CPUS -t_srs EPSG:3857 -tr "$TR" "$TR" -r bilinear -co COMPRESS=DEFLATE work/hs_rgba.tif work/hs_out.tif
+          gdaldem color-relief work/hs_raw.tif work/ramp.txt work/hs_rgba.tif -alpha -co BIGTIFF=YES -co TILED=YES -co COMPRESS=DEFLATE
+          rm -f work/hs_raw.tif
+          gdalwarp -multi -wo NUM_THREADS=ALL_CPUS -t_srs EPSG:3857 -tr "$TR" "$TR" -r bilinear -co BIGTIFF=YES -co TILED=YES -co COMPRESS=DEFLATE work/hs_rgba.tif work/hs_out.tif
+          rm -f work/hs_rgba.tif
           gdal_translate -of MBTiles -co TILE_FORMAT=WEBP -co QUALITY="$QUALITY" work/hs_out.tif "$OUT"
+          rm -f work/hs_out.tif
           gdaladdo -r average "$OUT" $OVERVIEWS
 
           ls -lh "$OUT"
