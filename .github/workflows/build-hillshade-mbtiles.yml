@@ -18,6 +18,24 @@ on:
           - uae_oman
           - jordan
           - egypt
+      max_zoom:
+        description: "Max zoom (12 = 2x sharper, 11 = smaller)"
+        required: true
+        type: choice
+        default: "12"
+        options:
+          - "12"
+          - "11"
+      webp_quality:
+        description: "WebP quality (60 recommended for sharp + compact size)"
+        required: true
+        type: choice
+        default: "60"
+        options:
+          - "55"
+          - "60"
+          - "65"
+          - "75"
   schedule:
     # Monthly on the 2nd at 06:00 UTC (09:00 AM Riyadh time)
     - cron: "0 6 2 * *"
@@ -28,7 +46,7 @@ permissions:
 jobs:
   build-hillshade:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       max-parallel: 2
@@ -70,21 +88,32 @@ jobs:
           done
           ls tiles/*.hgt | wc -l
 
-      - name: Build Transparent WebP Hillshade MBTiles (Z6–Z11, Two-Tone Sunlit + Shadow)
+      - name: Build Transparent WebP Hillshade MBTiles
         run: |
           REGION="${{ matrix.region }}"
+          MAX_ZOOM="${{ inputs.max_zoom || '12' }}"
+          QUALITY="${{ inputs.webp_quality || '60' }}"
           OUT="${REGION}-hillshade.mbtiles"
 
-          gdalbuildvrt work/dem.vrt tiles/*.hgt
-          gdaldem hillshade work/dem.vrt work/hs_raw.tif -z 2.6 -az 315 -alt 40 -compute_edges
+          if [ "$MAX_ZOOM" = "12" ]; then
+            TR="38.218"
+            OVERVIEWS="2 4 8 16 32 64"
+          else
+            TR="76.437"
+            OVERVIEWS="2 4 8 16 32"
+          fi
 
-          printf "0 58 44 28 135\n115 72 55 35 80\n172 0 0 0 0\n188 0 0 0 0\n225 255 250 232 80\n255 255 252 240 135\n" > work/ramp.txt
+          echo "Building $OUT | max_zoom=$MAX_ZOOM | res=${TR}m/px | webp_quality=$QUALITY"
+          gdalbuildvrt work/dem.vrt tiles/*.hgt
+          gdaldem hillshade work/dem.vrt work/hs_raw.tif -z 2.8 -az 315 -alt 42 -compute_edges
+
+          # Wider transparent neutral band (166..194) cuts flat-desert noise and saves space
+          printf "0 56 42 26 140\n115 70 53 33 82\n166 0 0 0 0\n194 0 0 0 0\n228 255 250 232 78\n255 255 252 240 132\n" > work/ramp.txt
 
           gdaldem color-relief work/hs_raw.tif work/ramp.txt work/hs_rgba.tif -alpha -co COMPRESS=DEFLATE
-          # Resample to EPSG:3857 at Zoom 11 resolution (~76.437 m/px)
-          gdalwarp -t_srs EPSG:3857 -tr 76.437 76.437 -r bilinear -co COMPRESS=DEFLATE work/hs_rgba.tif work/hs_z11.tif
-          gdal_translate -of MBTiles -co TILE_FORMAT=WEBP -co QUALITY=75 work/hs_z11.tif "$OUT"
-          gdaladdo -r average "$OUT" 2 4 8 16 32
+          gdalwarp -multi -wo NUM_THREADS=ALL_CPUS -t_srs EPSG:3857 -tr "$TR" "$TR" -r bilinear -co COMPRESS=DEFLATE work/hs_rgba.tif work/hs_out.tif
+          gdal_translate -of MBTiles -co TILE_FORMAT=WEBP -co QUALITY="$QUALITY" work/hs_out.tif "$OUT"
+          gdaladdo -r average "$OUT" $OVERVIEWS
 
           ls -lh "$OUT"
 
