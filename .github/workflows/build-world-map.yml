@@ -1,6 +1,8 @@
 name: Build World Base Map (OAM 1-8 min)
 
 on:
+  schedule:
+    - cron: "0 4 15 */3 *"
   workflow_dispatch:
 
 permissions:
