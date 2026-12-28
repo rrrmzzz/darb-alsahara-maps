@@ -1,6 +1,8 @@
 name: Build Offline Contour Maps (30m SRTM)
 
 on:
+  schedule:
+    - cron: "0 2 20 */3 *"
   workflow_dispatch:
     inputs:
       region:
@@ -36,7 +38,7 @@ on:
       detail:
         description: "دقة الفاصل الرأسي (20m_100m متوازن، 10m_50m دقة عالية، 50m_100m خفيف جداً)"
         required: true
-        default: "20m_100m"
+        default: "50m_100m"
         type: choice
         options:
           - 20m_100m
@@ -44,7 +46,7 @@ on:
           - 50m_100m
 
 concurrency:
-  group: build-contours-${{ inputs.region }}
+  group: build-contours-${{ inputs.region || 'saudi_all' }}
   cancel-in-progress: false
 
 permissions:
@@ -85,8 +87,8 @@ jobs:
 
       - name: Download 30m SRTM Tiles & Generate Contours
         env:
-          REGION: ${{ inputs.region }}
-          DETAIL: ${{ inputs.detail }}
+          REGION: ${{ inputs.region || 'saudi_all' }}
+          DETAIL: ${{ inputs.detail || '50m_100m' }}
         run: |
           mkdir -p hgt out
           python3 - << 'EOF'
@@ -187,7 +189,7 @@ jobs:
       - name: Compile Contours .map File
         env:
           JAVACMD_OPTIONS: "-Xmx10G"
-          REGION: ${{ inputs.region }}
+          REGION: ${{ inputs.region || 'saudi_all' }}
         run: |
           PBF=$(ls out/contours*.osm.pbf | head -n 1)
           $OSMOSIS_BIN \
@@ -206,4 +208,4 @@ jobs:
         with:
           tag_name: contours-latest
           name: Darb Al-Sahara Offline Contours (30m SRTM)
-          files: ${{ inputs.region }}-contours.map
+          files: ${{ inputs.region || 'saudi_all' }}-contours.map
