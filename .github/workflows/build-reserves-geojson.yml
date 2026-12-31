@@ -130,7 +130,7 @@ jobs:
             echo '{"type":"FeatureCollection","features":[]}' > "work/empty.geojson"
           fi
 
-      - name: Convert, Merge, Deduplicate & Simplify GeoJSON
+      - name: Convert, Merge, Deduplicate, Clip to Country Borders & Simplify GeoJSON
         run: |
           REGION="${{ matrix.region }}"
           OUT="${REGION}-reserves.geojson"
@@ -142,12 +142,60 @@ jobs:
             osmtogeojson "$f" > "work/geojson/${base}.geojson" || true
           done
 
+          curl -fsSL \
+            "https://raw.githubusercontent.com/nvkelso/natural-earth-vector/master/geojson/ne_50m_admin_0_countries.geojson" \
+            -o work/ne_50m_countries.geojson
+
           python3 - << PYEOF
           import glob, json
           from shapely.geometry import shape, mapping
+          from shapely.ops import unary_union
+
+          REGION = "${REGION}"
+          REGION_ISO = {
+              "gcc":        {"SAU", "KWT", "ARE", "QAT", "BHR", "OMN"},
+              "egypt":      {"EGY"},
+              "jordan":     {"JOR"},
+              "syria":      {"SYR"},
+              "lebanon":    {"LBN"},
+              "iraq":       {"IRQ"},
+              "yemen":      {"YEM"},
+              "sudan":      {"SDN"},
+              "libya":      {"LBY"},
+              "tunisia":    {"TUN"},
+              "algeria":    {"DZA"},
+              "morocco":    {"MAR"},
+              "turkey":     {"TUR"},
+              "azerbaijan": {"AZE"},
+              "georgia":    {"GEO"},
+              "bosnia":     {"BIH"},
+              "indonesia":  {"IDN"},
+              "malaysia":   {"MYS"},
+          }
+
+          target_iso = REGION_ISO.get(REGION, set())
+          country_clip = None
+          if target_iso:
+              with open("work/ne_50m_countries.geojson", "r", encoding="utf-8") as cf:
+                  countries = json.load(cf)
+              polys = []
+              for f in countries.get("features", []):
+                  p = f.get("properties") or {}
+                  code = (p.get("ISO_A3") or p.get("ADM0_A3") or "").upper()
+                  code_adm = (p.get("ADM0_A3") or "").upper()
+                  if code in target_iso or code_adm in target_iso:
+                      g = shape(f["geometry"])
+                      if not g.is_valid:
+                          g = g.buffer(0)
+                      polys.append(g)
+              if polys:
+                  # Small 0.02° (~2 km) coastal buffer keeps island/marine reserves
+                  country_clip = unary_union(polys).buffer(0.02)
+                  print(f"Loaded clip polygon for {REGION}: {sorted(target_iso)}")
 
           seen_ids = set()
           cleaned = []
+          dropped_outside = 0
 
           for path in sorted(glob.glob("work/geojson/*.geojson")):
               try:
@@ -170,6 +218,17 @@ jobs:
                           geom = geom.buffer(0)
                       if geom.is_empty:
                           continue
+
+                      if country_clip is not None:
+                          if not geom.intersects(country_clip):
+                              dropped_outside += 1
+                              continue
+                          if not country_clip.contains(geom):
+                              geom = geom.intersection(country_clip)
+                              if geom.is_empty:
+                                  dropped_outside += 1
+                                  continue
+
                       geom_s = geom.simplify(0.001, preserve_topology=True)
                       if geom_s.is_empty or geom_s.area < 0.00005:
                           continue
@@ -199,7 +258,7 @@ jobs:
           with open("${OUT}", "w", encoding="utf-8") as f:
               json.dump({"type": "FeatureCollection", "features": cleaned}, f, ensure_ascii=False, separators=(",", ":"))
 
-          print(f"Saved ${OUT}: {len(cleaned)} unique cleaned reserves")
+          print(f"Saved ${OUT}: {len(cleaned)} unique cleaned reserves (dropped {dropped_outside} outside border)")
           PYEOF
 
           ls -lh "$OUT"
